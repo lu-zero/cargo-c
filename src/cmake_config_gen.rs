@@ -174,15 +174,16 @@ impl CMakeConfig {
     /// prefix when it lies under the prefix, so the installed tree can move,
     /// absolute otherwise.
     fn path(&self, path: &Path) -> String {
-        match path.strip_prefix(&self.prefix) {
+        let path = normalize(path);
+        match path.strip_prefix(normalize(&self.prefix)) {
             Ok(rest) if rest.as_os_str().is_empty() => format!("${{{PREFIX_VARIABLE}}}"),
             Ok(rest) => format!("${{{PREFIX_VARIABLE}}}/{}", escape(&forward_slashes(rest))),
-            Err(_) => escape(&forward_slashes(path)),
+            Err(_) => escape(&forward_slashes(&path)),
         }
     }
 
     fn prefix_line(&self) -> String {
-        match self.install_dir().strip_prefix(&self.prefix) {
+        match normalize(&self.install_dir()).strip_prefix(normalize(&self.prefix)) {
             Ok(rest) => {
                 let up = vec![".."; rest.components().count()].join("/");
                 format!(
@@ -276,9 +277,21 @@ impl CMakeConfig {
     /// found makes an optional `find_package` end not found instead of
     /// failing the configuration.
     fn lookup(&self, out: &mut String, prefix: &str, imported: bool, modules: &[String]) {
+        // FindPkgConfig has no `!=`: such a module is looked up without the
+        // constraint and its excluded version refused afterwards.
+        let mut exclusions: Vec<(&str, &str)> = Vec::new();
         let specs: Vec<String> = modules
             .iter()
-            .map(|module| format!("\"{}\"", escape(module)))
+            .map(|module| {
+                let name = match module.split_once("!=") {
+                    Some((name, version)) => {
+                        exclusions.push((name, version));
+                        name
+                    }
+                    None => module.as_str(),
+                };
+                format!("\"{}\"", escape(name))
+            })
             .collect();
         let imported = if imported { " IMPORTED_TARGET" } else { "" };
         let _ = writeln!(
@@ -287,16 +300,39 @@ impl CMakeConfig {
             specs.join(" ")
         );
         let _ = writeln!(out, "if(NOT {prefix}_FOUND)");
+        Self::not_found(
+            out,
+            &format!("pkg-config modules not found: {}", modules.join(", ")),
+        );
+        let _ = writeln!(out, "endif()");
+        for (index, (name, version)) in exclusions.into_iter().enumerate() {
+            let check = format!("{prefix}_excluded{index}");
+            let _ = writeln!(out, "pkg_check_modules({check} QUIET \"{}\")", escape(name));
+            let _ = writeln!(
+                out,
+                "if(\"${{{check}_VERSION}}\" VERSION_EQUAL \"{}\")",
+                escape(version)
+            );
+            Self::not_found(
+                out,
+                &format!("{name} {version} is excluded by {name} != {version}"),
+            );
+            let _ = writeln!(out, "endif()");
+        }
+    }
+
+    /// The body that ends the configuration with the package not found;
+    /// `find_package` itself fails when the lookup was `REQUIRED`.
+    fn not_found(out: &mut String, message: &str) {
         let _ = writeln!(out, "  set(${{CMAKE_FIND_PACKAGE_NAME}}_FOUND FALSE)");
         let _ = writeln!(
             out,
-            "  set(${{CMAKE_FIND_PACKAGE_NAME}}_NOT_FOUND_MESSAGE \"pkg-config modules not found: {}\")",
-            escape(&modules.join(", "))
+            "  set(${{CMAKE_FIND_PACKAGE_NAME}}_NOT_FOUND_MESSAGE \"{}\")",
+            escape(message)
         );
         let _ = writeln!(out, "  unset(_cargo_c_find_args)");
         let _ = writeln!(out, "  unset({PREFIX_VARIABLE})");
         let _ = writeln!(out, "  return()");
-        let _ = writeln!(out, "endif()");
     }
 
     /// Finds the declared pkg-config dependencies through `FindPkgConfig`,
@@ -583,6 +619,28 @@ pub fn link_libraries(libs: &str) -> Vec<String> {
     items
 }
 
+/// `path` with `.` dropped and `..` applied to the component before it, as
+/// the file system resolves them when no component is a symlink; a leading
+/// `..` of a relative path is kept.
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(normal.components().next_back(), Some(Component::Normal(_))) {
+                    normal.pop();
+                } else if !normal.has_root() {
+                    normal.push("..");
+                }
+            }
+            other => normal.push(other),
+        }
+    }
+    normal
+}
+
 fn forward_slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
@@ -825,6 +883,42 @@ mod test {
             ["dep", "leaf", "glib-2.0>=2.56", "zlib", "libffi<4", "c!=1"]
         );
         assert_eq!(module_specs(" , "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_excluded_version_is_checked_outside_pkg_check_modules() {
+        // FindPkgConfig has no `!=`: the module is looked up without the
+        // constraint and the excluded version refused afterwards.
+        let mut c = config("/usr/lib");
+        c.requires = module_specs("dep != 1.0, zlib");
+        c.shared = Some(unix_shared());
+        let rendered = c.render_config();
+        assert!(rendered.contains(
+            "pkg_check_modules(_cargo_c_foo_requires ${_cargo_c_find_args} IMPORTED_TARGET \"dep\" \"zlib\")\n"
+        ));
+        assert!(rendered.contains(
+            "pkg_check_modules(_cargo_c_foo_requires_excluded0 QUIET \"dep\")\n\
+             if(\"${_cargo_c_foo_requires_excluded0_VERSION}\" VERSION_EQUAL \"1.0\")\n\
+             \x20 set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)\n\
+             \x20 set(${CMAKE_FIND_PACKAGE_NAME}_NOT_FOUND_MESSAGE \"dep 1.0 is excluded by dep != 1.0\")\n"
+        ));
+        // No module specification handed to FindPkgConfig carries `!=`.
+        assert!(!rendered.contains("\"dep!=1.0\""));
+    }
+
+    #[test]
+    fn parent_components_do_not_shift_the_prefix() {
+        // lib/../lib64 is lib64: three levels from the configuration file.
+        let mut c = config("/usr/lib/../lib64");
+        c.static_lib = Some(static_lib());
+        let rendered = c.render_config();
+        assert!(rendered.contains("\"${CMAKE_CURRENT_LIST_DIR}/../../..\" ABSOLUTE"));
+        assert!(rendered.contains("IMPORTED_LOCATION \"${_cargo_c_import_prefix}/lib64/libfoo.a\""));
+        let mut outside = config("/opt/x/../libs");
+        outside.static_lib = Some(static_lib());
+        assert!(outside
+            .render_config()
+            .contains("IMPORTED_LOCATION \"/opt/libs/libfoo.a\""));
     }
 
     #[test]
