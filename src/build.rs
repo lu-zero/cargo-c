@@ -380,6 +380,7 @@ pub struct PkgConfigCApiConfig {
     pub version: String,
     pub requires: Option<String>,
     pub requires_private: Option<String>,
+    pub cflags: Option<String>,
     pub strip_include_path_components: usize,
 }
 
@@ -743,6 +744,7 @@ fn resolve_pkg_config_config(
     let mut version = pkg.version().to_string();
     let mut requires = None;
     let mut requires_private = None;
+    let mut cflags = None;
     let mut strip_include_path_components = 0;
 
     if let Some(pc) = pc {
@@ -764,6 +766,9 @@ fn resolve_pkg_config_config(
         if let Some(req) = pc.get("requires_private").and_then(|v| v.as_str()) {
             requires_private = Some(String::from(req));
         }
+        if let Some(flags) = pc.get("cflags").and_then(|v| v.as_str()) {
+            cflags = Some(String::from(flags));
+        }
         strip_include_path_components = pc
             .get("strip_include_path_components")
             .map(|v| v.clone().try_into())
@@ -777,6 +782,7 @@ fn resolve_pkg_config_config(
         version,
         requires,
         requires_private,
+        cflags,
         strip_include_path_components,
     })
 }
@@ -2088,6 +2094,7 @@ mod tests {
                 version: "0.1.0".into(),
                 requires: None,
                 requires_private: None,
+                cflags: None,
                 strip_include_path_components: 0,
             },
             library: LibraryCApiConfig {

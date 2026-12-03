@@ -285,6 +285,7 @@ mod test {
                 version: "1.2.3".into(),
                 requires: None,
                 requires_private: None,
+                cflags: None,
                 strip_include_path_components: 0,
             },
             library: crate::build::LibraryCApiConfig {
