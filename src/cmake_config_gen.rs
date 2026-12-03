@@ -44,6 +44,8 @@ pub struct CMakeConfig {
     /// both libraries link against.
     pub stdlib: Option<String>,
     pub includedir: Option<PathBuf>,
+    /// `includedir` of the pkg-config file, which `${includedir}` names.
+    pub includedir_root: PathBuf,
     /// `pkg_config.cflags`, in pkg-config's shell syntax.
     pub compile_flags: Option<String>,
     /// `pkg_config.requires`: modules both libraries' consumers need.
@@ -190,55 +192,135 @@ impl CMakeConfig {
             let _ = writeln!(
                 out,
                 "    INTERFACE_COMPILE_OPTIONS \"SHELL:{}\"",
-                escape(flags.trim())
+                self.expand_pc_variables(&escape(flags.trim()))
             );
         }
     }
 
-    /// The `pkg_check_modules` prefix of `requires` or `requires_private`.
-    fn requires_prefix(&self, private: bool) -> String {
+    /// The escaped flags with the variables the pkg-config file defines
+    /// (`prefix`, `exec_prefix`, `libdir`, `includedir`) replaced by the
+    /// installation paths, as pkg-config expands them; other references stay
+    /// literal.
+    fn expand_pc_variables(&self, escaped: &str) -> String {
+        [
+            ("exec_prefix", &self.prefix),
+            ("prefix", &self.prefix),
+            ("libdir", &self.libdir),
+            ("includedir", &self.includedir_root),
+        ]
+        .into_iter()
+        .fold(escaped.to_owned(), |text, (name, path)| {
+            text.replace(&format!("\\${{{name}}}"), &self.path(path))
+        })
+    }
+
+    /// `_cargo_c_<name>_<kind>`, the name of a dependency lookup.
+    fn lookup_name(&self, kind: &str) -> String {
         let name: String = self
             .name
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let kind = if private {
-            "requires_private"
-        } else {
-            "requires"
-        };
         format!("_cargo_c_{name}_{kind}")
     }
 
-    /// Finds the declared pkg-config dependencies through CMake's
-    /// `FindPkgConfig`, as imported targets the library targets link.
+    /// The modules the shared target links: the public ones, when a shared
+    /// library is installed.
+    fn shared_modules(&self) -> &[String] {
+        if self.shared.is_some() {
+            &self.requires
+        } else {
+            &[]
+        }
+    }
+
+    /// The modules the static target links: every declared one, when a
+    /// static library is installed.
+    fn static_modules(&self) -> Vec<String> {
+        if self.static_lib.is_none() {
+            return Vec::new();
+        }
+        self.requires
+            .iter()
+            .chain(&self.requires_private)
+            .cloned()
+            .collect()
+    }
+
+    /// One `pkg_check_modules` call; a module not found makes an optional
+    /// `find_package` end not found instead of failing the configuration.
+    fn lookup(&self, out: &mut String, prefix: &str, imported: bool, modules: &[String]) {
+        // pkg_check_modules takes `name>=version` without spaces.
+        let specs: Vec<String> = modules
+            .iter()
+            .map(|module| {
+                format!(
+                    "\"{}\"",
+                    escape(&module.split_whitespace().collect::<String>())
+                )
+            })
+            .collect();
+        let imported = if imported { " IMPORTED_TARGET" } else { "" };
+        let _ = writeln!(
+            out,
+            "pkg_check_modules({prefix} ${{_cargo_c_find_args}}{imported} {})",
+            specs.join(" ")
+        );
+        let _ = writeln!(out, "if(NOT {prefix}_FOUND)");
+        let _ = writeln!(out, "  set(${{CMAKE_FIND_PACKAGE_NAME}}_FOUND FALSE)");
+        let _ = writeln!(
+            out,
+            "  set(${{CMAKE_FIND_PACKAGE_NAME}}_NOT_FOUND_MESSAGE \"pkg-config modules not found: {}\")",
+            escape(&modules.join(", "))
+        );
+        let _ = writeln!(out, "  unset(_cargo_c_find_args)");
+        let _ = writeln!(out, "  unset({PREFIX_VARIABLE})");
+        let _ = writeln!(out, "  return()");
+        let _ = writeln!(out, "endif()");
+    }
+
+    /// Finds the declared pkg-config dependencies through `FindPkgConfig`,
+    /// with the enclosing `find_package`'s `REQUIRED` and `QUIET`: the public
+    /// modules as an imported target for the shared library, and every
+    /// module's `--static` metadata as an interface target for the static one.
     fn requires_lines(&self, out: &mut String) {
-        if self.requires.is_empty() && self.requires_private.is_empty() {
+        let shared = self.shared_modules();
+        let all = self.static_modules();
+        if shared.is_empty() && all.is_empty() {
             return;
         }
         let _ = writeln!(out, "include(CMakeFindDependencyMacro)");
         let _ = writeln!(out, "find_dependency(PkgConfig)");
-        for (private, modules) in [(false, &self.requires), (true, &self.requires_private)] {
-            if modules.is_empty() {
-                continue;
-            }
-            // pkg_check_modules takes `name>=version` without spaces.
-            let specs: Vec<String> = modules
-                .iter()
-                .map(|module| escape(&module.split_whitespace().collect::<String>()))
-                .collect();
+        let _ = writeln!(out, "set(_cargo_c_find_args)");
+        let _ = writeln!(out, "if(${{CMAKE_FIND_PACKAGE_NAME}}_FIND_REQUIRED)");
+        let _ = writeln!(out, "  list(APPEND _cargo_c_find_args REQUIRED)\nendif()");
+        let _ = writeln!(out, "if(${{CMAKE_FIND_PACKAGE_NAME}}_FIND_QUIETLY)");
+        let _ = writeln!(out, "  list(APPEND _cargo_c_find_args QUIET)\nendif()");
+        if !shared.is_empty() {
+            self.lookup(out, &self.lookup_name("requires"), true, shared);
+        }
+        if !all.is_empty() {
+            let prefix = self.lookup_name("static");
+            self.lookup(out, &prefix, false, &all);
+            let target = self.lookup_name("static_requires");
+            let _ = writeln!(out, "if(NOT TARGET {target})");
+            let _ = writeln!(out, "  add_library({target} INTERFACE IMPORTED)");
+            let _ = writeln!(out, "  set_target_properties({target} PROPERTIES");
             let _ = writeln!(
                 out,
-                "pkg_check_modules({} REQUIRED IMPORTED_TARGET {})",
-                self.requires_prefix(private),
-                specs
-                    .iter()
-                    .map(|s| format!("\"{s}\""))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                "    INTERFACE_INCLUDE_DIRECTORIES \"${{{prefix}_STATIC_INCLUDE_DIRS}}\""
             );
+            let _ = writeln!(
+                out,
+                "    INTERFACE_COMPILE_OPTIONS \"${{{prefix}_STATIC_CFLAGS_OTHER}}\""
+            );
+            let _ = writeln!(
+                out,
+                "    INTERFACE_LINK_LIBRARIES \"${{{prefix}_STATIC_LDFLAGS}}\""
+            );
+            let _ = writeln!(out, "  )\nendif()");
         }
-        out.push('\n');
+        let _ = writeln!(out, "unset(_cargo_c_find_args)\n");
     }
 
     fn shared_target(&self, out: &mut String, target: &str, shared: &SharedLibrary) {
@@ -289,11 +371,12 @@ impl CMakeConfig {
     /// the library itself is in an `install_subdir`.
     fn link_libraries_property(&self, out: &mut String, natives: &[String], is_static: bool) {
         let mut items: Vec<String> = natives.iter().map(|l| escape(l)).collect();
-        if !self.requires.is_empty() {
-            items.push(format!("PkgConfig::{}", self.requires_prefix(false)));
-        }
-        if is_static && !self.requires_private.is_empty() {
-            items.push(format!("PkgConfig::{}", self.requires_prefix(true)));
+        if is_static {
+            if !self.static_modules().is_empty() {
+                items.push(self.lookup_name("static_requires"));
+            }
+        } else if !self.shared_modules().is_empty() {
+            items.push(format!("PkgConfig::{}", self.lookup_name("requires")));
         }
         if let Some(stdlib) = &self.stdlib {
             items.push(self.path(&self.libdir.join(stdlib)));
@@ -464,6 +547,7 @@ mod test {
             bindir: "/usr/bin".into(),
             stdlib: None,
             includedir: Some("/usr/include/foo-1".into()),
+            includedir_root: "/usr/include".into(),
             compile_flags: None,
             requires: vec![],
             requires_private: vec![],
@@ -610,21 +694,61 @@ mod test {
         c.shared = Some(unix_shared());
         c.static_lib = Some(static_lib());
         let rendered = c.render_config();
+        // The enclosing find_package's REQUIRED and QUIET decide how a
+        // missing module is reported; an optional lookup ends not found.
         assert!(rendered.contains(
             "include(CMakeFindDependencyMacro)\nfind_dependency(PkgConfig)\n\
-             pkg_check_modules(_cargo_c_foo_1_requires REQUIRED IMPORTED_TARGET \"glib-2.0>=2.56\" \"zlib\")\n\
-             pkg_check_modules(_cargo_c_foo_1_requires_private REQUIRED IMPORTED_TARGET \"libffi\")\n"
+             set(_cargo_c_find_args)\n\
+             if(${CMAKE_FIND_PACKAGE_NAME}_FIND_REQUIRED)\n  list(APPEND _cargo_c_find_args REQUIRED)\nendif()\n\
+             if(${CMAKE_FIND_PACKAGE_NAME}_FIND_QUIETLY)\n  list(APPEND _cargo_c_find_args QUIET)\nendif()\n"
         ));
-        // The shared library carries its public dependencies; the static one
-        // also needs the private ones.
+        // Shared consumers: the public modules as pkg-config reports them.
+        assert!(rendered.contains(
+            "pkg_check_modules(_cargo_c_foo_1_requires ${_cargo_c_find_args} IMPORTED_TARGET \"glib-2.0>=2.56\" \"zlib\")\n\
+             if(NOT _cargo_c_foo_1_requires_FOUND)\n\
+             \x20 set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)\n"
+        ));
+        assert!(rendered.contains("  return()\nendif()\n"));
+        // Static consumers: every module with its --static metadata.
+        assert!(rendered.contains(
+            "pkg_check_modules(_cargo_c_foo_1_static ${_cargo_c_find_args} \"glib-2.0>=2.56\" \"zlib\" \"libffi\")\n"
+        ));
+        assert!(rendered.contains(
+            "  add_library(_cargo_c_foo_1_static_requires INTERFACE IMPORTED)\n\
+             \x20 set_target_properties(_cargo_c_foo_1_static_requires PROPERTIES\n\
+             \x20   INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_foo_1_static_STATIC_INCLUDE_DIRS}\"\n\
+             \x20   INTERFACE_COMPILE_OPTIONS \"${_cargo_c_foo_1_static_STATIC_CFLAGS_OTHER}\"\n\
+             \x20   INTERFACE_LINK_LIBRARIES \"${_cargo_c_foo_1_static_STATIC_LDFLAGS}\"\n"
+        ));
         assert!(rendered.contains(
             "IMPORTED_SONAME \"libfoo.so.1\"\n    INTERFACE_LINK_LIBRARIES \"PkgConfig::_cargo_c_foo_1_requires\"\n"
         ));
         assert!(rendered.contains(
-            "INTERFACE_LINK_LIBRARIES \"pthread;m;-framework Security;PkgConfig::_cargo_c_foo_1_requires;PkgConfig::_cargo_c_foo_1_requires_private\""
+            "INTERFACE_LINK_LIBRARIES \"pthread;m;-framework Security;_cargo_c_foo_1_static_requires\""
         ));
+        // Only the lookup a built library needs is made.
+        let mut shared_only = c.clone();
+        shared_only.static_lib = None;
+        assert!(!shared_only.render_config().contains("_static"));
         // Without declared dependencies FindPkgConfig is not needed.
         assert!(!config("/usr/lib").render_config().contains("PkgConfig"));
+    }
+
+    #[test]
+    fn pkg_config_variables_in_flags_become_installation_paths() {
+        // The generated .pc defines prefix, exec_prefix, libdir and
+        // includedir; the same references resolve to the installed paths.
+        let mut c = config("/usr/lib");
+        c.compile_flags = Some(
+            "-I${includedir}/extra -DROOT=${prefix} -DEXEC=${exec_prefix} -L${libdir} -DOTHER=${other}"
+                .into(),
+        );
+        c.shared = Some(unix_shared());
+        assert!(c.render_config().contains(
+            "INTERFACE_COMPILE_OPTIONS \"SHELL:-I${_cargo_c_import_prefix}/include/extra \
+             -DROOT=${_cargo_c_import_prefix} -DEXEC=${_cargo_c_import_prefix} \
+             -L${_cargo_c_import_prefix}/lib -DOTHER=\\${other}\""
+        ));
     }
 
     #[test]

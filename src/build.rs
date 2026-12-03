@@ -204,6 +204,7 @@ fn cmake_config(
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned()),
         includedir,
+        includedir_root: paths.includedir.clone(),
         // Passed whole, in pkg-config's shell syntax; refused here when that
         // syntax is broken (an unterminated quote), as pkg-config would.
         compile_flags: match capi_config.pkg_config.cflags.as_deref() {
