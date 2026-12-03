@@ -78,20 +78,39 @@ pub fn version_file_name(name: &str) -> String {
 /// and a comparison operator with its version joins the module before it
 /// (`glib-2.0 >= 2.56` becomes `glib-2.0>=2.56`).
 pub fn module_specs(requires: &str) -> Vec<String> {
-    const OPERATORS: [&str; 6] = ["=", "!=", "<", "<=", ">", ">="];
-    let mut specs: Vec<String> = Vec::new();
-    let mut tokens = requires
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|token| !token.is_empty());
-    while let Some(token) = tokens.next() {
-        if OPERATORS.contains(&token) {
-            if let (Some(last), Some(version)) = (specs.last_mut(), tokens.next()) {
-                last.push_str(token);
-                last.push_str(version);
-                continue;
+    let is_operator = |c: char| matches!(c, '<' | '>' | '=' | '!');
+    let is_separator = |c: char| c == ',' || c.is_whitespace();
+    // Words and operators, whatever whitespace surrounds the operators.
+    let mut tokens: Vec<(bool, String)> = Vec::new();
+    let mut chars = requires.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if is_separator(c) {
+            chars.next();
+        } else {
+            let operator = is_operator(c);
+            let mut token = String::new();
+            while let Some(&c) = chars.peek() {
+                if is_separator(c) || is_operator(c) != operator {
+                    break;
+                }
+                token.push(c);
+                chars.next();
             }
+            tokens.push((operator, token));
         }
-        specs.push(token.to_owned());
+    }
+    let mut specs: Vec<String> = Vec::new();
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some((operator, token)) = tokens.next() {
+        if operator {
+            // An operator and its version join the module before them.
+            if let (Some(last), Some((false, version))) = (specs.last_mut(), tokens.next()) {
+                last.push_str(&token);
+                last.push_str(&version);
+            }
+        } else {
+            specs.push(token);
+        }
     }
     specs
 }
@@ -306,12 +325,21 @@ impl CMakeConfig {
         );
         let _ = writeln!(out, "endif()");
         for (index, (name, version)) in exclusions.into_iter().enumerate() {
+            // `!= v` is `< v` or `> v`, both of which pkg-config compares
+            // itself with its own version ordering.
             let check = format!("{prefix}_excluded{index}");
-            let _ = writeln!(out, "pkg_check_modules({check} QUIET \"{}\")", escape(name));
+            let (name_text, version_text) = (escape(name), escape(version));
             let _ = writeln!(
                 out,
-                "if(\"${{{check}_VERSION}}\" VERSION_EQUAL \"{}\")",
-                escape(version)
+                "pkg_check_modules({check}_below QUIET \"{name_text}<{version_text}\")"
+            );
+            let _ = writeln!(
+                out,
+                "pkg_check_modules({check}_above QUIET \"{name_text}>{version_text}\")"
+            );
+            let _ = writeln!(
+                out,
+                "if(NOT {check}_below_FOUND AND NOT {check}_above_FOUND)"
             );
             Self::not_found(
                 out,
@@ -883,6 +911,11 @@ mod test {
             ["dep", "leaf", "glib-2.0>=2.56", "zlib", "libffi<4", "c!=1"]
         );
         assert_eq!(module_specs(" , "), Vec::<String>::new());
+        // An operator binds whatever whitespace surrounds it.
+        for spaced in ["dep >=1.0", "dep>= 1.0", "dep>=1.0", "dep  >=  1.0"] {
+            assert_eq!(module_specs(spaced), ["dep>=1.0"], "{spaced}");
+        }
+        assert_eq!(module_specs("a !=2,b<3 c"), ["a!=2", "b<3", "c"]);
     }
 
     #[test]
@@ -896,12 +929,16 @@ mod test {
         assert!(rendered.contains(
             "pkg_check_modules(_cargo_c_foo_requires ${_cargo_c_find_args} IMPORTED_TARGET \"dep\" \"zlib\")\n"
         ));
+        // `!= 1.0` is `< 1.0` or `> 1.0`, both compared by pkg-config itself
+        // (CMake's VERSION_EQUAL would take 1.0beta for 1.0).
         assert!(rendered.contains(
-            "pkg_check_modules(_cargo_c_foo_requires_excluded0 QUIET \"dep\")\n\
-             if(\"${_cargo_c_foo_requires_excluded0_VERSION}\" VERSION_EQUAL \"1.0\")\n\
+            "pkg_check_modules(_cargo_c_foo_requires_excluded0_below QUIET \"dep<1.0\")\n\
+             pkg_check_modules(_cargo_c_foo_requires_excluded0_above QUIET \"dep>1.0\")\n\
+             if(NOT _cargo_c_foo_requires_excluded0_below_FOUND AND NOT _cargo_c_foo_requires_excluded0_above_FOUND)\n\
              \x20 set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)\n\
              \x20 set(${CMAKE_FIND_PACKAGE_NAME}_NOT_FOUND_MESSAGE \"dep 1.0 is excluded by dep != 1.0\")\n"
         ));
+        assert!(!rendered.contains("VERSION_EQUAL \"1.0\""));
         // No module specification handed to FindPkgConfig carries `!=`.
         assert!(!rendered.contains("\"dep!=1.0\""));
     }
