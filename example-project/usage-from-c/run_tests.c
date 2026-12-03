@@ -1,6 +1,11 @@
 #include "example_project/example_project.h"
 #include <stdio.h>
 
+/* Set by the `cflags` key of the pkg-config metadata. */
+#ifndef EXAMPLE_PROJECT_FROM_PKG_CONFIG
+#error "the pkg-config Cflags do not carry the configured define"
+#endif
+
 int main() {
     ExampleProjectOddCounter *counter = example_project_oddcounter_new(4);
     if (counter) {

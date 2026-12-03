@@ -21,6 +21,7 @@ subdirectory = "example-project-0.1/example_project"
 
 [package.metadata.capi.pkg_config]
 strip_include_path_components = 1
+cflags = "-DEXAMPLE_PROJECT_FROM_PKG_CONFIG=1"
 
 [package.metadata.capi.library]
 rustflags = "-Cpanic=abort"
