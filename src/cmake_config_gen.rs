@@ -39,6 +39,10 @@ pub struct CMakeConfig {
     pub library_dir: PathBuf,
     /// Where a DLL is installed.
     pub bindir: PathBuf,
+    /// The Rust standard library deployed into `libdir` with
+    /// `-C prefer-dynamic` (its file, or import library on Windows), which
+    /// both libraries link against.
+    pub stdlib: Option<String>,
     pub includedir: Option<PathBuf>,
     pub compile_options: Vec<String>,
     pub shared: Option<SharedLibrary>,
@@ -53,12 +57,76 @@ pub fn install_dir(libdir: &Path, name: &str) -> PathBuf {
     libdir.join("cmake").join(name)
 }
 
+/// `find_package(<Name>)` looks for `<lowercase name>-config.cmake`.
 pub fn config_file_name(name: &str) -> String {
-    format!("{name}-config.cmake")
+    format!("{}-config.cmake", name.to_lowercase())
 }
 
 pub fn version_file_name(name: &str) -> String {
-    format!("{name}-config-version.cmake")
+    format!("{}-config-version.cmake", name.to_lowercase())
+}
+
+/// Splits pkg-config flags the way pkg-config does, with shell rules:
+/// whitespace separates arguments, single quotes keep everything literal,
+/// double quotes keep whitespace and honour `\` before `\`, `"`, `$` and a
+/// backquote, and a `\` outside quotes escapes the next character.
+pub fn shell_words(flags: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = flags.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => word.push(c),
+                        None => return Err(format!("unterminated ' in {flags:?}")),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(c @ ('\\' | '"' | '$' | '`')) => word.push(c),
+                            Some(c) => {
+                                word.push('\\');
+                                word.push(c);
+                            }
+                            None => return Err(format!("unterminated \" in {flags:?}")),
+                        },
+                        Some(c) => word.push(c),
+                        None => return Err(format!("unterminated \" in {flags:?}")),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(c) = chars.next() {
+                    word.push(c);
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Ok(words)
 }
 
 impl CMakeConfig {
@@ -153,8 +221,22 @@ impl CMakeConfig {
                 );
             }
         }
+        self.link_libraries_property(out, &[]);
         let _ = writeln!(out, "  )");
         let _ = writeln!(out, "endif()");
+    }
+
+    /// `INTERFACE_LINK_LIBRARIES`: the native libraries, then the deployed
+    /// dynamic stdlib, which lies in libdir even when the library itself is
+    /// in an `install_subdir`.
+    fn link_libraries_property(&self, out: &mut String, natives: &[String]) {
+        let mut items: Vec<String> = natives.iter().map(|l| escape(l)).collect();
+        if let Some(stdlib) = &self.stdlib {
+            items.push(self.path(&self.libdir.join(stdlib)));
+        }
+        if !items.is_empty() {
+            let _ = writeln!(out, "    INTERFACE_LINK_LIBRARIES \"{}\"", items.join(";"));
+        }
     }
 
     fn static_target(&self, out: &mut String, target: &str, static_lib: &StaticLibrary) {
@@ -168,18 +250,7 @@ impl CMakeConfig {
             self.path(&self.library_dir.join(&static_lib.file))
         );
         let _ = writeln!(out, "    IMPORTED_LINK_INTERFACE_LANGUAGES \"C\"");
-        if !static_lib.link_libraries.is_empty() {
-            let libraries: Vec<String> = static_lib
-                .link_libraries
-                .iter()
-                .map(|l| escape(l))
-                .collect();
-            let _ = writeln!(
-                out,
-                "    INTERFACE_LINK_LIBRARIES \"{}\"",
-                libraries.join(";")
-            );
-        }
+        self.link_libraries_property(out, &static_lib.link_libraries);
         let _ = writeln!(out, "  )");
         let _ = writeln!(out, "endif()");
     }
@@ -324,6 +395,7 @@ mod test {
             libdir: libdir.into(),
             library_dir: libdir.into(),
             bindir: "/usr/bin".into(),
+            stdlib: None,
             includedir: Some("/usr/include/foo-1".into()),
             compile_options: vec![],
             shared: None,
@@ -482,5 +554,59 @@ mod test {
                 "-Wl,-z,now"
             ]
         );
+    }
+
+    #[test]
+    fn consumer_flags_are_split_as_pkg_config_splits_them() {
+        // pkg-config splits Cflags with shell rules: quotes and backslashes
+        // keep whitespace inside one argument and are not part of it.
+        assert_eq!(
+            shell_words(r#"-DA=1  -DNAME="hello world" -I'/opt/my dir' -DB=a\ b -DC="q\"x""#)
+                .unwrap(),
+            vec![
+                "-DA=1",
+                "-DNAME=hello world",
+                "-I/opt/my dir",
+                "-DB=a b",
+                "-DC=q\"x"
+            ]
+        );
+        assert_eq!(shell_words("").unwrap(), Vec::<String>::new());
+        assert!(shell_words("-DA=\"open").is_err());
+        assert!(shell_words("-DA='open").is_err());
+    }
+
+    #[test]
+    fn config_file_names_are_lowercase() {
+        // find_package(Foo) looks for foo-config.cmake (or FooConfig.cmake).
+        assert_eq!(config_file_name("Foo"), "foo-config.cmake");
+        assert_eq!(version_file_name("Foo"), "foo-config-version.cmake");
+        assert_eq!(
+            install_dir(Path::new("/usr/lib"), "Foo"),
+            PathBuf::from("/usr/lib/cmake/Foo")
+        );
+    }
+
+    #[test]
+    fn a_deployed_dynamic_stdlib_is_linked_with_both_targets() {
+        let mut c = config("/usr/lib/plugins");
+        c.libdir = "/usr/lib".into();
+        c.shared = Some(unix_shared());
+        c.static_lib = Some(static_lib());
+        c.stdlib = Some("libstd-abc.so".into());
+        let rendered = c.render_config();
+        // The stdlib sits in libdir, not in the install_subdir of the library.
+        assert_eq!(
+            rendered
+                .matches("INTERFACE_LINK_LIBRARIES \"${_cargo_c_import_prefix}/lib/libstd-abc.so")
+                .count(),
+            1
+        );
+        assert!(rendered.contains(
+            "INTERFACE_LINK_LIBRARIES \"pthread;m;-framework Security;${_cargo_c_import_prefix}/lib/libstd-abc.so\""
+        ));
+        assert!(rendered.contains(
+            "IMPORTED_LOCATION \"${_cargo_c_import_prefix}/lib/plugins/libfoo.so.1.2.3\""
+        ));
     }
 }
