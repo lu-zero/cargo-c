@@ -410,6 +410,18 @@ impl CMakeConfig {
             if self.static_lib.is_some() {
                 // `-framework X` arrives as two list items; a lone `X` would
                 // become `-lX`, so the pair is joined into one link item.
+                // The metadata's own -L directories, where a -l library is
+                // looked up as the linker would; a library found there is
+                // linked by full path, so CMake puts its directory on the
+                // run path. Others (system directories) stay -l.
+                let _ = writeln!(out, "set(_cargo_c_dirs)");
+                let _ = writeln!(
+                    out,
+                    "foreach(_cargo_c_item IN LISTS {prefix}_STATIC_LDFLAGS)"
+                );
+                let _ = writeln!(out, "  if(_cargo_c_item MATCHES \"^-L(.+)$\")");
+                let _ = writeln!(out, "    list(APPEND _cargo_c_dirs \"${{CMAKE_MATCH_1}}\")");
+                let _ = writeln!(out, "  endif()\nendforeach()");
                 let _ = writeln!(out, "set(_cargo_c_link)");
                 let _ = writeln!(out, "set(_cargo_c_framework FALSE)");
                 let _ = writeln!(
@@ -424,6 +436,28 @@ impl CMakeConfig {
                 let _ = writeln!(out, "    set(_cargo_c_framework FALSE)");
                 let _ = writeln!(out, "  elseif(_cargo_c_item STREQUAL \"-framework\")");
                 let _ = writeln!(out, "    set(_cargo_c_framework TRUE)");
+                let lib = self.lookup_name("lib");
+                let _ = writeln!(
+                    out,
+                    "  elseif(_cargo_c_dirs AND _cargo_c_item MATCHES \"^-l([^:].*)$\")"
+                );
+                let _ = writeln!(out, "    set(_cargo_c_name \"${{CMAKE_MATCH_1}}\")");
+                let _ = writeln!(
+                    out,
+                    "    find_library({lib}_${{_cargo_c_name}} NAMES \"${{_cargo_c_name}}\" PATHS ${{_cargo_c_dirs}} NO_DEFAULT_PATH)"
+                );
+                let _ = writeln!(out, "    mark_as_advanced({lib}_${{_cargo_c_name}})");
+                let _ = writeln!(out, "    if({lib}_${{_cargo_c_name}})");
+                let _ = writeln!(
+                    out,
+                    "      list(APPEND _cargo_c_link \"${{{lib}_${{_cargo_c_name}}}}\")"
+                );
+                let _ = writeln!(out, "    else()");
+                let _ = writeln!(
+                    out,
+                    "      list(APPEND _cargo_c_link \"${{_cargo_c_item}}\")"
+                );
+                let _ = writeln!(out, "    endif()");
                 let _ = writeln!(out, "  else()");
                 let _ = writeln!(out, "    list(APPEND _cargo_c_link \"${{_cargo_c_item}}\")");
                 let _ = writeln!(out, "  endif()\nendforeach()");
@@ -442,6 +476,7 @@ impl CMakeConfig {
                 let _ = writeln!(out, "    INTERFACE_LINK_LIBRARIES \"${{_cargo_c_link}}\"");
                 let _ = writeln!(out, "  )\nendif()");
                 let _ = writeln!(out, "unset(_cargo_c_link)\nunset(_cargo_c_framework)");
+                let _ = writeln!(out, "unset(_cargo_c_dirs)\nunset(_cargo_c_name)");
                 let _ = writeln!(out, "unset(_cargo_c_item)");
             }
         }
@@ -871,6 +906,24 @@ mod test {
             "foreach(_cargo_c_item IN LISTS _cargo_c_foo_1_all_STATIC_LDFLAGS)\n\
              \x20 if(_cargo_c_framework)\n\
              \x20   list(APPEND _cargo_c_link \"-framework ${_cargo_c_item}\")\n"
+        ));
+        // A -l library found in the metadata's own -L directories is linked
+        // by full path, so CMake knows its location for the run path.
+        assert!(rendered.contains(
+            "foreach(_cargo_c_item IN LISTS _cargo_c_foo_1_all_STATIC_LDFLAGS)\n\
+             \x20 if(_cargo_c_item MATCHES \"^-L(.+)$\")\n\
+             \x20   list(APPEND _cargo_c_dirs \"${CMAKE_MATCH_1}\")\n"
+        ));
+        assert!(rendered.contains(
+            "  elseif(_cargo_c_dirs AND _cargo_c_item MATCHES \"^-l([^:].*)$\")\n\
+             \x20   set(_cargo_c_name \"${CMAKE_MATCH_1}\")\n\
+             \x20   find_library(_cargo_c_foo_1_lib_${_cargo_c_name} NAMES \"${_cargo_c_name}\" PATHS ${_cargo_c_dirs} NO_DEFAULT_PATH)\n\
+             \x20   mark_as_advanced(_cargo_c_foo_1_lib_${_cargo_c_name})\n\
+             \x20   if(_cargo_c_foo_1_lib_${_cargo_c_name})\n\
+             \x20     list(APPEND _cargo_c_link \"${_cargo_c_foo_1_lib_${_cargo_c_name}}\")\n\
+             \x20   else()\n\
+             \x20     list(APPEND _cargo_c_link \"${_cargo_c_item}\")\n\
+             \x20   endif()\n"
         ));
         assert!(rendered.contains(
             "  add_library(_cargo_c_foo_1_static_requires INTERFACE IMPORTED)\n\
