@@ -321,6 +321,7 @@ mod test {
                     plugin: false,
                 },
                 install: Default::default(),
+                cmake: None,
             },
         );
         pkg.add_lib("-lbar").add_cflag("-DFOO");
@@ -376,6 +377,7 @@ mod test {
                     plugin: false,
                 },
                 install: Default::default(),
+                cmake: None,
             },
         );
 
@@ -422,6 +424,7 @@ mod test {
                 plugin: false,
             },
             install: Default::default(),
+            cmake: None,
         }
     }
 
