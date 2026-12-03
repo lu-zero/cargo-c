@@ -119,6 +119,18 @@ jobs:
         working-directory: example-project/usage-from-c
         run: make
 
+      - name: Test usage from C (CMake package)
+        if: runner.os != 'Windows'
+        working-directory: example-project/usage-from-c
+        run: |
+          set -ex
+          for target in example-project example-project-static; do
+            cmake -S . -B "build-cmake-$target" -DCMAKE_PREFIX_PATH=/usr/local \
+              -DEXAMPLE_PROJECT_TARGET="ExampleProject::$target"
+            cmake --build "build-cmake-$target"
+            ctest --test-dir "build-cmake-$target" --output-on-failure
+          done
+
       - name: Setup Meson + Ninja
         if: runner.os == 'Windows' && matrix.toolchain-suffix == '-msvc'
         run: |
@@ -140,6 +152,20 @@ jobs:
           meson setup build
           meson compile -C build
           meson test -C build
+
+      - name: Test usage from C (CMake package)
+        if: runner.os == 'Windows' && matrix.toolchain-suffix == '-msvc'
+        working-directory: example-project/usage-from-c
+        shell: bash
+        run: |
+          set -ex
+          for target in example-project example-project-static; do
+            cmake -S . -B "build-cmake-$target" -G Ninja \
+              -DCMAKE_PREFIX_PATH='${{ steps.msys2.outputs.msys2-location }}\ucrt64' \
+              -DEXAMPLE_PROJECT_TARGET="ExampleProject::$target"
+            cmake --build "build-cmake-$target"
+            ctest --test-dir "build-cmake-$target" --output-on-failure
+          done
 
   example-project-cygwin:
     runs-on: windows-latest

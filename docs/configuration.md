@@ -56,6 +56,31 @@ cflags = "-DFOO_STATIC_API=1 -DFOO_NO_THREADS=1"
 strip_include_path_components = 1
 ```
 
+## CMake package generation
+
+When the table is present, `<name>-config.cmake` and `<name>-config-version.cmake`
+are generated and installed to `{libdir}/cmake/<name>`, so `find_package(<name>)`
+finds the library. Without the table nothing is generated.
+
+```toml
+[package.metadata.capi.cmake]
+# Package name for find_package(). Defaults to the pkg-config file name.
+name = "libfoo"
+# Namespace of the imported targets. Defaults to the package name.
+namespace = "Foo"
+# Imported target name. Defaults to the library name.
+target = "foo"
+```
+
+`<namespace>::<target>` is the shared library when one is built, the static one
+otherwise; when both are built, `<namespace>::<target>-static` is the static one,
+carrying the native libraries it needs. The targets carry the include path and
+`pkg_config.cflags` as their interface. Paths are relative to the installed
+configuration file when they lie under the prefix, so the installed tree can be
+moved. The version file accepts a request for the same major version (the same
+minor version below 1.0) that is not newer than the installed one, and refuses a
+consumer with a different pointer width.
+
 ## Library generation
 
 ```toml

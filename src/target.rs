@@ -299,6 +299,7 @@ mod test {
                 plugin: false,
             },
             install: Default::default(),
+            cmake: None,
         }
     }
 
