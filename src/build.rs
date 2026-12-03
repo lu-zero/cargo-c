@@ -117,8 +117,9 @@ fn cmake_config(
     build_targets: &BuildTargets,
     paths: &InstallPaths,
     static_libs: &str,
+    stdlib: Option<&Path>,
     rustc_target: &target::Target,
-) -> CMakeConfig {
+) -> anyhow::Result<CMakeConfig> {
     use crate::install::{LibType, UnixLibNames};
 
     let library_dir = paths.lib_install_dir(capi_config);
@@ -185,7 +186,7 @@ fn cmake_config(
         _ => None,
     });
 
-    CMakeConfig {
+    Ok(CMakeConfig {
         name: cmake.name.clone(),
         namespace: cmake.namespace.clone(),
         target: cmake.target.clone(),
@@ -199,19 +200,19 @@ fn cmake_config(
             paths.bindir.clone()
         },
         library_dir,
+        stdlib: stdlib
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned()),
         includedir,
-        compile_options: capi_config
-            .pkg_config
-            .cflags
-            .as_deref()
-            .unwrap_or("")
-            .split_whitespace()
-            .map(String::from)
-            .collect(),
+        // Split as pkg-config splits Cflags, so a quoted argument stays one.
+        compile_options: crate::cmake_config_gen::shell_words(
+            capi_config.pkg_config.cflags.as_deref().unwrap_or(""),
+        )
+        .map_err(|error| anyhow::anyhow!("pkg_config.cflags: {error}"))?,
         shared,
         static_lib,
         pointer_width,
-    }
+    })
 }
 
 fn build_cmake_files(
@@ -1791,8 +1792,9 @@ pub fn cbuild(
                     build_targets,
                     &cpkg.install_paths,
                     &pkg_config_static_libs,
+                    cpkg.dynamic_stdlib.as_deref(),
                     &rustc_target,
-                );
+                )?;
                 build_cmake_files(ws, &root_output, &cmake)?;
             }
 
