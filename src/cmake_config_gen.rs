@@ -73,6 +73,29 @@ pub fn version_file_name(name: &str) -> String {
     format!("{}-config-version.cmake", name.to_lowercase())
 }
 
+/// The module specifications of a pkg-config `Requires` value, as
+/// `pkg_check_modules` takes them: commas and whitespace separate modules,
+/// and a comparison operator with its version joins the module before it
+/// (`glib-2.0 >= 2.56` becomes `glib-2.0>=2.56`).
+pub fn module_specs(requires: &str) -> Vec<String> {
+    const OPERATORS: [&str; 6] = ["=", "!=", "<", "<=", ">", ">="];
+    let mut specs: Vec<String> = Vec::new();
+    let mut tokens = requires
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|token| !token.is_empty());
+    while let Some(token) = tokens.next() {
+        if OPERATORS.contains(&token) {
+            if let (Some(last), Some(version)) = (specs.last_mut(), tokens.next()) {
+                last.push_str(token);
+                last.push_str(version);
+                continue;
+            }
+        }
+        specs.push(token.to_owned());
+    }
+    specs
+}
+
 /// Splits pkg-config flags the way pkg-config does, with shell rules:
 /// whitespace separates arguments, single quotes keep everything literal,
 /// double quotes keep whitespace and honour `\` before `\`, `"`, `$` and a
@@ -234,31 +257,28 @@ impl CMakeConfig {
         }
     }
 
-    /// The modules the static target links: every declared one, when a
-    /// static library is installed.
-    fn static_modules(&self) -> Vec<String> {
-        if self.static_lib.is_none() {
-            return Vec::new();
-        }
-        self.requires
-            .iter()
-            .chain(&self.requires_private)
-            .cloned()
-            .collect()
+    /// Whether the lookup of every declared module is needed: for the static
+    /// target's `--static` metadata, or for the private modules' compile
+    /// requirements on the shared target.
+    fn needs_all_modules(&self) -> bool {
+        let any = !self.requires.is_empty() || !self.requires_private.is_empty();
+        any && (self.static_lib.is_some()
+            || (self.shared.is_some() && !self.requires_private.is_empty()))
     }
 
-    /// One `pkg_check_modules` call; a module not found makes an optional
-    /// `find_package` end not found instead of failing the configuration.
+    /// Whether the shared target takes the private modules' compile
+    /// requirements (a public header may include their headers).
+    fn shared_private_compile(&self) -> bool {
+        self.shared.is_some() && !self.requires_private.is_empty()
+    }
+
+    /// One `pkg_check_modules` call over module specifications; a module not
+    /// found makes an optional `find_package` end not found instead of
+    /// failing the configuration.
     fn lookup(&self, out: &mut String, prefix: &str, imported: bool, modules: &[String]) {
-        // pkg_check_modules takes `name>=version` without spaces.
         let specs: Vec<String> = modules
             .iter()
-            .map(|module| {
-                format!(
-                    "\"{}\"",
-                    escape(&module.split_whitespace().collect::<String>())
-                )
-            })
+            .map(|module| format!("\"{}\"", escape(module)))
             .collect();
         let imported = if imported { " IMPORTED_TARGET" } else { "" };
         let _ = writeln!(
@@ -285,8 +305,7 @@ impl CMakeConfig {
     /// module's `--static` metadata as an interface target for the static one.
     fn requires_lines(&self, out: &mut String) {
         let shared = self.shared_modules();
-        let all = self.static_modules();
-        if shared.is_empty() && all.is_empty() {
+        if shared.is_empty() && !self.needs_all_modules() {
             return;
         }
         let _ = writeln!(out, "include(CMakeFindDependencyMacro)");
@@ -299,26 +318,68 @@ impl CMakeConfig {
         if !shared.is_empty() {
             self.lookup(out, &self.lookup_name("requires"), true, shared);
         }
-        if !all.is_empty() {
-            let prefix = self.lookup_name("static");
+        if self.needs_all_modules() {
+            let all: Vec<String> = self
+                .requires
+                .iter()
+                .chain(&self.requires_private)
+                .cloned()
+                .collect();
+            let prefix = self.lookup_name("all");
             self.lookup(out, &prefix, false, &all);
-            let target = self.lookup_name("static_requires");
-            let _ = writeln!(out, "if(NOT TARGET {target})");
-            let _ = writeln!(out, "  add_library({target} INTERFACE IMPORTED)");
-            let _ = writeln!(out, "  set_target_properties({target} PROPERTIES");
-            let _ = writeln!(
-                out,
-                "    INTERFACE_INCLUDE_DIRECTORIES \"${{{prefix}_STATIC_INCLUDE_DIRS}}\""
-            );
-            let _ = writeln!(
-                out,
-                "    INTERFACE_COMPILE_OPTIONS \"${{{prefix}_STATIC_CFLAGS_OTHER}}\""
-            );
-            let _ = writeln!(
-                out,
-                "    INTERFACE_LINK_LIBRARIES \"${{{prefix}_STATIC_LDFLAGS}}\""
-            );
-            let _ = writeln!(out, "  )\nendif()");
+            if self.shared_private_compile() {
+                // Compile requirements only; the libraries stay static-only.
+                let target = self.lookup_name("private_compile");
+                let _ = writeln!(out, "if(NOT TARGET {target})");
+                let _ = writeln!(out, "  add_library({target} INTERFACE IMPORTED)");
+                let _ = writeln!(out, "  set_target_properties({target} PROPERTIES");
+                let _ = writeln!(
+                    out,
+                    "    INTERFACE_INCLUDE_DIRECTORIES \"${{{prefix}_INCLUDE_DIRS}}\""
+                );
+                let _ = writeln!(
+                    out,
+                    "    INTERFACE_COMPILE_OPTIONS \"${{{prefix}_CFLAGS_OTHER}}\""
+                );
+                let _ = writeln!(out, "  )\nendif()");
+            }
+            if self.static_lib.is_some() {
+                // `-framework X` arrives as two list items; a lone `X` would
+                // become `-lX`, so the pair is joined into one link item.
+                let _ = writeln!(out, "set(_cargo_c_link)");
+                let _ = writeln!(out, "set(_cargo_c_framework FALSE)");
+                let _ = writeln!(
+                    out,
+                    "foreach(_cargo_c_item IN LISTS {prefix}_STATIC_LDFLAGS)"
+                );
+                let _ = writeln!(out, "  if(_cargo_c_framework)");
+                let _ = writeln!(
+                    out,
+                    "    list(APPEND _cargo_c_link \"-framework ${{_cargo_c_item}}\")"
+                );
+                let _ = writeln!(out, "    set(_cargo_c_framework FALSE)");
+                let _ = writeln!(out, "  elseif(_cargo_c_item STREQUAL \"-framework\")");
+                let _ = writeln!(out, "    set(_cargo_c_framework TRUE)");
+                let _ = writeln!(out, "  else()");
+                let _ = writeln!(out, "    list(APPEND _cargo_c_link \"${{_cargo_c_item}}\")");
+                let _ = writeln!(out, "  endif()\nendforeach()");
+                let target = self.lookup_name("static_requires");
+                let _ = writeln!(out, "if(NOT TARGET {target})");
+                let _ = writeln!(out, "  add_library({target} INTERFACE IMPORTED)");
+                let _ = writeln!(out, "  set_target_properties({target} PROPERTIES");
+                let _ = writeln!(
+                    out,
+                    "    INTERFACE_INCLUDE_DIRECTORIES \"${{{prefix}_STATIC_INCLUDE_DIRS}}\""
+                );
+                let _ = writeln!(
+                    out,
+                    "    INTERFACE_COMPILE_OPTIONS \"${{{prefix}_STATIC_CFLAGS_OTHER}}\""
+                );
+                let _ = writeln!(out, "    INTERFACE_LINK_LIBRARIES \"${{_cargo_c_link}}\"");
+                let _ = writeln!(out, "  )\nendif()");
+                let _ = writeln!(out, "unset(_cargo_c_link)\nunset(_cargo_c_framework)");
+                let _ = writeln!(out, "unset(_cargo_c_item)");
+            }
         }
         let _ = writeln!(out, "unset(_cargo_c_find_args)\n");
     }
@@ -372,11 +433,16 @@ impl CMakeConfig {
     fn link_libraries_property(&self, out: &mut String, natives: &[String], is_static: bool) {
         let mut items: Vec<String> = natives.iter().map(|l| escape(l)).collect();
         if is_static {
-            if !self.static_modules().is_empty() {
+            if self.needs_all_modules() {
                 items.push(self.lookup_name("static_requires"));
             }
-        } else if !self.shared_modules().is_empty() {
-            items.push(format!("PkgConfig::{}", self.lookup_name("requires")));
+        } else {
+            if !self.shared_modules().is_empty() {
+                items.push(format!("PkgConfig::{}", self.lookup_name("requires")));
+            }
+            if self.shared_private_compile() {
+                items.push(self.lookup_name("private_compile"));
+            }
         }
         if let Some(stdlib) = &self.stdlib {
             items.push(self.path(&self.libdir.join(stdlib)));
@@ -689,8 +755,8 @@ mod test {
     fn declared_pkg_config_dependencies_reach_the_targets() {
         let mut c = config("/usr/lib");
         c.name = "foo-1".into();
-        c.requires = vec!["glib-2.0 >= 2.56".into(), "zlib".into()];
-        c.requires_private = vec!["libffi".into()];
+        c.requires = module_specs("glib-2.0 >= 2.56, zlib");
+        c.requires_private = module_specs("libffi");
         c.shared = Some(unix_shared());
         c.static_lib = Some(static_lib());
         let rendered = c.render_config();
@@ -709,29 +775,56 @@ mod test {
              \x20 set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)\n"
         ));
         assert!(rendered.contains("  return()\nendif()\n"));
-        // Static consumers: every module with its --static metadata.
+        // Every module, private ones included: --static metadata for the
+        // static target, compile requirements for the shared one.
         assert!(rendered.contains(
-            "pkg_check_modules(_cargo_c_foo_1_static ${_cargo_c_find_args} \"glib-2.0>=2.56\" \"zlib\" \"libffi\")\n"
+            "pkg_check_modules(_cargo_c_foo_1_all ${_cargo_c_find_args} \"glib-2.0>=2.56\" \"zlib\" \"libffi\")\n"
+        ));
+        // `-framework X` from the static metadata stays one link item.
+        assert!(rendered.contains(
+            "foreach(_cargo_c_item IN LISTS _cargo_c_foo_1_all_STATIC_LDFLAGS)\n\
+             \x20 if(_cargo_c_framework)\n\
+             \x20   list(APPEND _cargo_c_link \"-framework ${_cargo_c_item}\")\n"
         ));
         assert!(rendered.contains(
             "  add_library(_cargo_c_foo_1_static_requires INTERFACE IMPORTED)\n\
              \x20 set_target_properties(_cargo_c_foo_1_static_requires PROPERTIES\n\
-             \x20   INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_foo_1_static_STATIC_INCLUDE_DIRS}\"\n\
-             \x20   INTERFACE_COMPILE_OPTIONS \"${_cargo_c_foo_1_static_STATIC_CFLAGS_OTHER}\"\n\
-             \x20   INTERFACE_LINK_LIBRARIES \"${_cargo_c_foo_1_static_STATIC_LDFLAGS}\"\n"
+             \x20   INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_foo_1_all_STATIC_INCLUDE_DIRS}\"\n\
+             \x20   INTERFACE_COMPILE_OPTIONS \"${_cargo_c_foo_1_all_STATIC_CFLAGS_OTHER}\"\n\
+             \x20   INTERFACE_LINK_LIBRARIES \"${_cargo_c_link}\"\n"
+        ));
+        // The private modules' headers, which a public header may include,
+        // reach shared consumers without their libraries.
+        assert!(rendered.contains(
+            "  add_library(_cargo_c_foo_1_private_compile INTERFACE IMPORTED)\n\
+             \x20 set_target_properties(_cargo_c_foo_1_private_compile PROPERTIES\n\
+             \x20   INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_foo_1_all_INCLUDE_DIRS}\"\n\
+             \x20   INTERFACE_COMPILE_OPTIONS \"${_cargo_c_foo_1_all_CFLAGS_OTHER}\"\n"
         ));
         assert!(rendered.contains(
-            "IMPORTED_SONAME \"libfoo.so.1\"\n    INTERFACE_LINK_LIBRARIES \"PkgConfig::_cargo_c_foo_1_requires\"\n"
+            "IMPORTED_SONAME \"libfoo.so.1\"\n    INTERFACE_LINK_LIBRARIES \"PkgConfig::_cargo_c_foo_1_requires;_cargo_c_foo_1_private_compile\"\n"
         ));
         assert!(rendered.contains(
             "INTERFACE_LINK_LIBRARIES \"pthread;m;-framework Security;_cargo_c_foo_1_static_requires\""
         ));
-        // Only the lookup a built library needs is made.
-        let mut shared_only = c.clone();
-        shared_only.static_lib = None;
-        assert!(!shared_only.render_config().contains("_static"));
+        // Only the lookups a built library needs are made.
+        let mut shared_public = c.clone();
+        shared_public.static_lib = None;
+        shared_public.requires_private.clear();
+        assert!(!shared_public.render_config().contains("_all"));
         // Without declared dependencies FindPkgConfig is not needed.
         assert!(!config("/usr/lib").render_config().contains("PkgConfig"));
+    }
+
+    #[test]
+    fn requirement_lists_split_like_pkg_config() {
+        // Commas and whitespace separate modules; an operator and its
+        // version belong to the module before them.
+        assert_eq!(
+            module_specs("dep leaf, glib-2.0 >= 2.56,zlib  libffi<4 c != 1"),
+            ["dep", "leaf", "glib-2.0>=2.56", "zlib", "libffi<4", "c!=1"]
+        );
+        assert_eq!(module_specs(" , "), Vec::<String>::new());
     }
 
     #[test]
