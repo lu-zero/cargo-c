@@ -81,8 +81,9 @@ uses, with `${prefix}`, `${exec_prefix}`, `${libdir}` and `${includedir}`
 resolved to the installed paths) as their interface, and a Rust standard library
 deployed with `-C prefer-dynamic` as a link dependency. The modules of
 `pkg_config.requires` are found through CMake's `FindPkgConfig`: the shared
-target links them, the static target links every declared module with its
-`--static` metadata (`requires_private` included). A missing module fails a
+target links them and takes the compile requirements of `requires_private`,
+the static target links every declared module with its `--static` metadata
+(`requires_private` included). A missing module fails a
 `REQUIRED` lookup and makes an optional one report the package not found. Paths are relative to the installed
 configuration file when they lie under the prefix, so the installed tree can be
 moved. The version file accepts a request for the same major version (the same

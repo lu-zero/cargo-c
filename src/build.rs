@@ -215,24 +215,20 @@ fn cmake_config(
             }
             None => None,
         },
-        requires: modules(capi_config.pkg_config.requires.as_deref()),
-        requires_private: modules(capi_config.pkg_config.requires_private.as_deref()),
+        requires: crate::cmake_config_gen::module_specs(
+            capi_config.pkg_config.requires.as_deref().unwrap_or(""),
+        ),
+        requires_private: crate::cmake_config_gen::module_specs(
+            capi_config
+                .pkg_config
+                .requires_private
+                .as_deref()
+                .unwrap_or(""),
+        ),
         shared,
         static_lib,
         pointer_width,
     })
-}
-
-/// The modules of a pkg-config `Requires` value, as `PkgConfig::new` reads
-/// it: comma separated.
-fn modules(requires: Option<&str>) -> Vec<String> {
-    requires
-        .into_iter()
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .filter(|module| !module.is_empty())
-        .map(String::from)
-        .collect()
 }
 
 fn build_cmake_files(
