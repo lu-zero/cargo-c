@@ -1,0 +1,1122 @@
+//! CMake package configuration files (`<name>-config.cmake` and
+//! `<name>-config-version.cmake`), so that `find_package(<name>)` finds an
+//! installed library and links it through an imported target.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+/// The shared library as installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedLibrary {
+    /// ELF or Mach-O: the installed file and, when the linker records one,
+    /// the name a consumer's binary refers to it by.
+    Unix {
+        file: String,
+        soname: Option<String>,
+    },
+    /// A DLL in `bindir` with its import library in `libdir`.
+    Windows { dll: String, import_library: String },
+}
+
+/// The static library as installed, with the native libraries it needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticLibrary {
+    pub file: String,
+    pub link_libraries: Vec<String>,
+}
+
+/// Everything the configuration files say about one installed package.
+#[derive(Debug, Clone)]
+pub struct CMakeConfig {
+    pub name: String,
+    pub namespace: String,
+    pub target: String,
+    pub version: String,
+    pub prefix: PathBuf,
+    /// `libdir`: the configuration files go to `<libdir>/cmake/<name>`.
+    pub libdir: PathBuf,
+    /// Where the libraries are installed: `libdir` or its `install_subdir`.
+    pub library_dir: PathBuf,
+    /// Where a DLL is installed.
+    pub bindir: PathBuf,
+    /// The Rust standard library deployed into `libdir` with
+    /// `-C prefer-dynamic` (its file, or import library on Windows), which
+    /// both libraries link against.
+    pub stdlib: Option<String>,
+    pub includedir: Option<PathBuf>,
+    /// `includedir` of the pkg-config file, which `${includedir}` names.
+    pub includedir_root: PathBuf,
+    /// `pkg_config.cflags`, in pkg-config's shell syntax.
+    pub compile_flags: Option<String>,
+    /// `pkg_config.requires`: modules both libraries' consumers need.
+    pub requires: Vec<String>,
+    /// `pkg_config.requires_private`: modules the static library also needs.
+    pub requires_private: Vec<String>,
+    pub shared: Option<SharedLibrary>,
+    pub static_lib: Option<StaticLibrary>,
+    pub pointer_width: Option<u32>,
+}
+
+const PREFIX_VARIABLE: &str = "_cargo_c_import_prefix";
+
+/// `<libdir>/cmake/<name>`, one of the locations `find_package` searches.
+pub fn install_dir(libdir: &Path, name: &str) -> PathBuf {
+    libdir.join("cmake").join(name)
+}
+
+/// `find_package(<Name>)` looks for `<lowercase name>-config.cmake`.
+pub fn config_file_name(name: &str) -> String {
+    format!("{}-config.cmake", name.to_lowercase())
+}
+
+pub fn version_file_name(name: &str) -> String {
+    format!("{}-config-version.cmake", name.to_lowercase())
+}
+
+/// The module specifications of a pkg-config `Requires` value, as
+/// `pkg_check_modules` takes them: commas and whitespace separate modules,
+/// and a comparison operator with its version joins the module before it
+/// (`glib-2.0 >= 2.56` becomes `glib-2.0>=2.56`).
+pub fn module_specs(requires: &str) -> Vec<String> {
+    let is_operator = |c: char| matches!(c, '<' | '>' | '=' | '!');
+    let is_separator = |c: char| c == ',' || c.is_whitespace();
+    // Words and operators, whatever whitespace surrounds the operators.
+    let mut tokens: Vec<(bool, String)> = Vec::new();
+    let mut chars = requires.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if is_separator(c) {
+            chars.next();
+        } else {
+            let operator = is_operator(c);
+            let mut token = String::new();
+            while let Some(&c) = chars.peek() {
+                if is_separator(c) || is_operator(c) != operator {
+                    break;
+                }
+                token.push(c);
+                chars.next();
+            }
+            tokens.push((operator, token));
+        }
+    }
+    let mut specs: Vec<String> = Vec::new();
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some((operator, token)) = tokens.next() {
+        if operator {
+            // An operator and its version join the module before them.
+            if let (Some(last), Some((false, version))) = (specs.last_mut(), tokens.next()) {
+                last.push_str(&token);
+                last.push_str(&version);
+            }
+        } else {
+            specs.push(token);
+        }
+    }
+    specs
+}
+
+/// Splits pkg-config flags the way pkg-config does, with shell rules:
+/// whitespace separates arguments, single quotes keep everything literal,
+/// double quotes keep whitespace and honour `\` before `\`, `"`, `$` and a
+/// backquote, and a `\` outside quotes escapes the next character.
+pub fn shell_words(flags: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = flags.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => word.push(c),
+                        None => return Err(format!("unterminated ' in {flags:?}")),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(c @ ('\\' | '"' | '$' | '`')) => word.push(c),
+                            Some(c) => {
+                                word.push('\\');
+                                word.push(c);
+                            }
+                            None => return Err(format!("unterminated \" in {flags:?}")),
+                        },
+                        Some(c) => word.push(c),
+                        None => return Err(format!("unterminated \" in {flags:?}")),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(c) = chars.next() {
+                    word.push(c);
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+impl CMakeConfig {
+    /// Directory the configuration files are installed into.
+    pub fn install_dir(&self) -> PathBuf {
+        install_dir(&self.libdir, &self.name)
+    }
+
+    /// `<namespace>::<target>`, the target a consumer links.
+    pub fn target_name(&self) -> String {
+        format!("{}::{}", self.namespace, self.target)
+    }
+
+    /// A path as the configuration file writes it: relative to the computed
+    /// prefix when it lies under the prefix, so the installed tree can move,
+    /// absolute otherwise.
+    fn path(&self, path: &Path) -> String {
+        let path = normalize(path);
+        match path.strip_prefix(normalize(&self.prefix)) {
+            Ok(rest) if rest.as_os_str().is_empty() => format!("${{{PREFIX_VARIABLE}}}"),
+            Ok(rest) => format!("${{{PREFIX_VARIABLE}}}/{}", escape(&forward_slashes(rest))),
+            Err(_) => escape(&forward_slashes(&path)),
+        }
+    }
+
+    fn prefix_line(&self) -> String {
+        match normalize(&self.install_dir()).strip_prefix(normalize(&self.prefix)) {
+            Ok(rest) => {
+                let up = vec![".."; rest.components().count()].join("/");
+                format!(
+                    "get_filename_component({PREFIX_VARIABLE} \"${{CMAKE_CURRENT_LIST_DIR}}/{up}\" ABSOLUTE)\n"
+                )
+            }
+            Err(_) => format!(
+                "set({PREFIX_VARIABLE} \"{}\")\n",
+                escape(&forward_slashes(&self.prefix))
+            ),
+        }
+    }
+
+    fn interface_properties(&self, out: &mut String) {
+        if let Some(includedir) = &self.includedir {
+            let _ = writeln!(
+                out,
+                "    INTERFACE_INCLUDE_DIRECTORIES \"{}\"",
+                self.path(includedir)
+            );
+        }
+        // One `SHELL:` group: CMake splits it with shell rules, as pkg-config
+        // splits Cflags, and never de-duplicates inside it, so a repeated
+        // option keeps its argument (`-include a.h -include b.h`).
+        if let Some(flags) = self
+            .compile_flags
+            .as_deref()
+            .filter(|f| !f.trim().is_empty())
+        {
+            let _ = writeln!(
+                out,
+                "    INTERFACE_COMPILE_OPTIONS \"SHELL:{}\"",
+                self.expand_pc_variables(&escape(flags.trim()))
+            );
+        }
+    }
+
+    /// The escaped flags with the variables the pkg-config file defines
+    /// (`prefix`, `exec_prefix`, `libdir`, `includedir`) replaced by the
+    /// installation paths, as pkg-config expands them; other references stay
+    /// literal.
+    fn expand_pc_variables(&self, escaped: &str) -> String {
+        [
+            ("exec_prefix", &self.prefix),
+            ("prefix", &self.prefix),
+            ("libdir", &self.libdir),
+            ("includedir", &self.includedir_root),
+        ]
+        .into_iter()
+        .fold(escaped.to_owned(), |text, (name, path)| {
+            text.replace(&format!("\\${{{name}}}"), &self.path(path))
+        })
+    }
+
+    /// `_cargo_c_<name>_<kind>`, the name of a dependency lookup.
+    fn lookup_name(&self, kind: &str) -> String {
+        let name: String = self
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        format!("_cargo_c_{name}_{kind}")
+    }
+
+    /// The modules the shared target links: the public ones, when a shared
+    /// library is installed.
+    fn shared_modules(&self) -> &[String] {
+        if self.shared.is_some() {
+            &self.requires
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether the lookup of every declared module is needed: for the static
+    /// target's `--static` metadata, or for the private modules' compile
+    /// requirements on the shared target.
+    fn needs_all_modules(&self) -> bool {
+        let any = !self.requires.is_empty() || !self.requires_private.is_empty();
+        any && (self.static_lib.is_some()
+            || (self.shared.is_some() && !self.requires_private.is_empty()))
+    }
+
+    /// Whether the shared target takes the private modules' compile
+    /// requirements (a public header may include their headers).
+    fn shared_private_compile(&self) -> bool {
+        self.shared.is_some() && !self.requires_private.is_empty()
+    }
+
+    /// One `pkg_check_modules` call over module specifications; a module not
+    /// found makes an optional `find_package` end not found instead of
+    /// failing the configuration.
+    fn lookup(&self, out: &mut String, prefix: &str, imported: bool, modules: &[String]) {
+        // FindPkgConfig has no `!=`: such a module is looked up without the
+        // constraint and its excluded version refused afterwards.
+        let mut exclusions: Vec<(&str, &str)> = Vec::new();
+        let specs: Vec<String> = modules
+            .iter()
+            .map(|module| {
+                let name = match module.split_once("!=") {
+                    Some((name, version)) => {
+                        exclusions.push((name, version));
+                        name
+                    }
+                    None => module.as_str(),
+                };
+                format!("\"{}\"", escape(name))
+            })
+            .collect();
+        let imported = if imported { " IMPORTED_TARGET" } else { "" };
+        let _ = writeln!(
+            out,
+            "pkg_check_modules({prefix} ${{_cargo_c_find_args}}{imported} {})",
+            specs.join(" ")
+        );
+        let _ = writeln!(out, "if(NOT {prefix}_FOUND)");
+        Self::not_found(
+            out,
+            &format!("pkg-config modules not found: {}", modules.join(", ")),
+        );
+        let _ = writeln!(out, "endif()");
+        for (index, (name, version)) in exclusions.into_iter().enumerate() {
+            // `!= v` is `< v` or `> v`, both of which pkg-config compares
+            // itself with its own version ordering.
+            let check = format!("{prefix}_excluded{index}");
+            let (name_text, version_text) = (escape(name), escape(version));
+            let _ = writeln!(
+                out,
+                "pkg_check_modules({check}_below QUIET \"{name_text}<{version_text}\")"
+            );
+            let _ = writeln!(
+                out,
+                "pkg_check_modules({check}_above QUIET \"{name_text}>{version_text}\")"
+            );
+            let _ = writeln!(
+                out,
+                "if(NOT {check}_below_FOUND AND NOT {check}_above_FOUND)"
+            );
+            Self::not_found(
+                out,
+                &format!("{name} {version} is excluded by {name} != {version}"),
+            );
+            let _ = writeln!(out, "endif()");
+        }
+    }
+
+    /// The body that ends the configuration with the package not found;
+    /// `find_package` itself fails when the lookup was `REQUIRED`.
+    fn not_found(out: &mut String, message: &str) {
+        let _ = writeln!(out, "  set(${{CMAKE_FIND_PACKAGE_NAME}}_FOUND FALSE)");
+        let _ = writeln!(
+            out,
+            "  set(${{CMAKE_FIND_PACKAGE_NAME}}_NOT_FOUND_MESSAGE \"{}\")",
+            escape(message)
+        );
+        let _ = writeln!(out, "  unset(_cargo_c_find_args)");
+        let _ = writeln!(out, "  unset({PREFIX_VARIABLE})");
+        let _ = writeln!(out, "  return()");
+    }
+
+    /// Finds the declared pkg-config dependencies through `FindPkgConfig`,
+    /// with the enclosing `find_package`'s `REQUIRED` and `QUIET`: the public
+    /// modules as an imported target for the shared library, and every
+    /// module's `--static` metadata as an interface target for the static one.
+    fn requires_lines(&self, out: &mut String) {
+        let shared = self.shared_modules();
+        if shared.is_empty() && !self.needs_all_modules() {
+            return;
+        }
+        let _ = writeln!(out, "include(CMakeFindDependencyMacro)");
+        let _ = writeln!(out, "find_dependency(PkgConfig)");
+        let _ = writeln!(out, "set(_cargo_c_find_args)");
+        let _ = writeln!(out, "if(${{CMAKE_FIND_PACKAGE_NAME}}_FIND_REQUIRED)");
+        let _ = writeln!(out, "  list(APPEND _cargo_c_find_args REQUIRED)\nendif()");
+        let _ = writeln!(out, "if(${{CMAKE_FIND_PACKAGE_NAME}}_FIND_QUIETLY)");
+        let _ = writeln!(out, "  list(APPEND _cargo_c_find_args QUIET)\nendif()");
+        if !shared.is_empty() {
+            self.lookup(out, &self.lookup_name("requires"), true, shared);
+        }
+        if self.needs_all_modules() {
+            let all: Vec<String> = self
+                .requires
+                .iter()
+                .chain(&self.requires_private)
+                .cloned()
+                .collect();
+            let prefix = self.lookup_name("all");
+            self.lookup(out, &prefix, false, &all);
+            if self.shared_private_compile() {
+                // Compile requirements only; the libraries stay static-only.
+                let target = self.lookup_name("private_compile");
+                let _ = writeln!(out, "if(NOT TARGET {target})");
+                let _ = writeln!(out, "  add_library({target} INTERFACE IMPORTED)");
+                let _ = writeln!(out, "  set_target_properties({target} PROPERTIES");
+                let _ = writeln!(
+                    out,
+                    "    INTERFACE_INCLUDE_DIRECTORIES \"${{{prefix}_INCLUDE_DIRS}}\""
+                );
+                let _ = writeln!(
+                    out,
+                    "    INTERFACE_COMPILE_OPTIONS \"${{{prefix}_CFLAGS_OTHER}}\""
+                );
+                let _ = writeln!(out, "  )\nendif()");
+            }
+            if self.static_lib.is_some() {
+                // `-framework X` arrives as two list items; a lone `X` would
+                // become `-lX`, so the pair is joined into one link item.
+                // The metadata's own -L directories, where a -l library is
+                // looked up as the linker would; a library found there is
+                // linked by full path, so CMake puts its directory on the
+                // run path. Others (system directories) stay -l.
+                let _ = writeln!(out, "set(_cargo_c_dirs)");
+                let _ = writeln!(
+                    out,
+                    "foreach(_cargo_c_item IN LISTS {prefix}_STATIC_LDFLAGS)"
+                );
+                let _ = writeln!(out, "  if(_cargo_c_item MATCHES \"^-L(.+)$\")");
+                let _ = writeln!(out, "    list(APPEND _cargo_c_dirs \"${{CMAKE_MATCH_1}}\")");
+                let _ = writeln!(out, "  endif()\nendforeach()");
+                let _ = writeln!(out, "set(_cargo_c_link)");
+                let _ = writeln!(out, "set(_cargo_c_framework FALSE)");
+                let _ = writeln!(
+                    out,
+                    "foreach(_cargo_c_item IN LISTS {prefix}_STATIC_LDFLAGS)"
+                );
+                let _ = writeln!(out, "  if(_cargo_c_framework)");
+                let _ = writeln!(
+                    out,
+                    "    list(APPEND _cargo_c_link \"-framework ${{_cargo_c_item}}\")"
+                );
+                let _ = writeln!(out, "    set(_cargo_c_framework FALSE)");
+                let _ = writeln!(out, "  elseif(_cargo_c_item STREQUAL \"-framework\")");
+                let _ = writeln!(out, "    set(_cargo_c_framework TRUE)");
+                let lib = self.lookup_name("lib");
+                let _ = writeln!(
+                    out,
+                    "  elseif(_cargo_c_dirs AND _cargo_c_item MATCHES \"^-l([^:].*)$\")"
+                );
+                let _ = writeln!(out, "    set(_cargo_c_name \"${{CMAKE_MATCH_1}}\")");
+                let _ = writeln!(
+                    out,
+                    "    find_library({lib}_${{_cargo_c_name}} NAMES \"${{_cargo_c_name}}\" PATHS ${{_cargo_c_dirs}} NO_DEFAULT_PATH)"
+                );
+                let _ = writeln!(out, "    mark_as_advanced({lib}_${{_cargo_c_name}})");
+                let _ = writeln!(out, "    if({lib}_${{_cargo_c_name}})");
+                let _ = writeln!(
+                    out,
+                    "      list(APPEND _cargo_c_link \"${{{lib}_${{_cargo_c_name}}}}\")"
+                );
+                let _ = writeln!(out, "    else()");
+                let _ = writeln!(
+                    out,
+                    "      list(APPEND _cargo_c_link \"${{_cargo_c_item}}\")"
+                );
+                let _ = writeln!(out, "    endif()");
+                let _ = writeln!(out, "  else()");
+                let _ = writeln!(out, "    list(APPEND _cargo_c_link \"${{_cargo_c_item}}\")");
+                let _ = writeln!(out, "  endif()\nendforeach()");
+                let target = self.lookup_name("static_requires");
+                let _ = writeln!(out, "if(NOT TARGET {target})");
+                let _ = writeln!(out, "  add_library({target} INTERFACE IMPORTED)");
+                let _ = writeln!(out, "  set_target_properties({target} PROPERTIES");
+                let _ = writeln!(
+                    out,
+                    "    INTERFACE_INCLUDE_DIRECTORIES \"${{{prefix}_STATIC_INCLUDE_DIRS}}\""
+                );
+                let _ = writeln!(
+                    out,
+                    "    INTERFACE_COMPILE_OPTIONS \"${{{prefix}_STATIC_CFLAGS_OTHER}}\""
+                );
+                let _ = writeln!(out, "    INTERFACE_LINK_LIBRARIES \"${{_cargo_c_link}}\"");
+                let _ = writeln!(out, "  )\nendif()");
+                let _ = writeln!(out, "unset(_cargo_c_link)\nunset(_cargo_c_framework)");
+                let _ = writeln!(out, "unset(_cargo_c_dirs)\nunset(_cargo_c_name)");
+                let _ = writeln!(out, "unset(_cargo_c_item)");
+            }
+        }
+        let _ = writeln!(out, "unset(_cargo_c_find_args)\n");
+    }
+
+    fn shared_target(&self, out: &mut String, target: &str, shared: &SharedLibrary) {
+        let _ = writeln!(out, "if(NOT TARGET {target})");
+        let _ = writeln!(out, "  add_library({target} SHARED IMPORTED)");
+        let _ = writeln!(out, "  set_target_properties({target} PROPERTIES");
+        self.interface_properties(out);
+        match shared {
+            SharedLibrary::Unix { file, soname } => {
+                let _ = writeln!(
+                    out,
+                    "    IMPORTED_LOCATION \"{}\"",
+                    self.path(&self.library_dir.join(file))
+                );
+                match soname {
+                    Some(soname) => {
+                        let _ = writeln!(out, "    IMPORTED_SONAME \"{}\"", escape(soname));
+                    }
+                    None => {
+                        let _ = writeln!(out, "    IMPORTED_NO_SONAME TRUE");
+                    }
+                }
+            }
+            SharedLibrary::Windows {
+                dll,
+                import_library,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "    IMPORTED_LOCATION \"{}\"",
+                    self.path(&self.bindir.join(dll))
+                );
+                let _ = writeln!(
+                    out,
+                    "    IMPORTED_IMPLIB \"{}\"",
+                    self.path(&self.library_dir.join(import_library))
+                );
+            }
+        }
+        self.link_libraries_property(out, &[], false);
+        let _ = writeln!(out, "  )");
+        let _ = writeln!(out, "endif()");
+    }
+
+    /// `INTERFACE_LINK_LIBRARIES`: the native libraries, the declared
+    /// pkg-config dependencies (the private ones for the static library
+    /// only), then the deployed dynamic stdlib, which lies in libdir even when
+    /// the library itself is in an `install_subdir`.
+    fn link_libraries_property(&self, out: &mut String, natives: &[String], is_static: bool) {
+        let mut items: Vec<String> = natives.iter().map(|l| escape(l)).collect();
+        if is_static {
+            if self.needs_all_modules() {
+                items.push(self.lookup_name("static_requires"));
+            }
+        } else {
+            if !self.shared_modules().is_empty() {
+                items.push(format!("PkgConfig::{}", self.lookup_name("requires")));
+            }
+            if self.shared_private_compile() {
+                items.push(self.lookup_name("private_compile"));
+            }
+        }
+        if let Some(stdlib) = &self.stdlib {
+            items.push(self.path(&self.libdir.join(stdlib)));
+        }
+        if !items.is_empty() {
+            let _ = writeln!(out, "    INTERFACE_LINK_LIBRARIES \"{}\"", items.join(";"));
+        }
+    }
+
+    fn static_target(&self, out: &mut String, target: &str, static_lib: &StaticLibrary) {
+        let _ = writeln!(out, "if(NOT TARGET {target})");
+        let _ = writeln!(out, "  add_library({target} STATIC IMPORTED)");
+        let _ = writeln!(out, "  set_target_properties({target} PROPERTIES");
+        self.interface_properties(out);
+        let _ = writeln!(
+            out,
+            "    IMPORTED_LOCATION \"{}\"",
+            self.path(&self.library_dir.join(&static_lib.file))
+        );
+        let _ = writeln!(out, "    IMPORTED_LINK_INTERFACE_LANGUAGES \"C\"");
+        self.link_libraries_property(out, &static_lib.link_libraries, true);
+        let _ = writeln!(out, "  )");
+        let _ = writeln!(out, "endif()");
+    }
+
+    /// The package configuration file. `<namespace>::<target>` is the shared
+    /// library when one is installed, the static one otherwise; with both,
+    /// `<namespace>::<target>-static` names the static one.
+    pub fn render_config(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "# Generated by cargo-c: CMake package configuration of {} {}.\n",
+            self.name, self.version
+        );
+        out.push_str(&self.prefix_line());
+        out.push('\n');
+        self.requires_lines(&mut out);
+
+        let target = self.target_name();
+        match (&self.shared, &self.static_lib) {
+            (Some(shared), Some(static_lib)) => {
+                self.shared_target(&mut out, &target, shared);
+                out.push('\n');
+                self.static_target(&mut out, &format!("{target}-static"), static_lib);
+            }
+            (Some(shared), None) => self.shared_target(&mut out, &target, shared),
+            (None, Some(static_lib)) => self.static_target(&mut out, &target, static_lib),
+            (None, None) => {}
+        }
+
+        let _ = writeln!(out, "\nunset({PREFIX_VARIABLE})");
+        out
+    }
+
+    /// The version file: compatible when the requested version is not newer
+    /// and has the same major version (the same minor version below 1.0),
+    /// unsuitable for a consumer with a different pointer width.
+    pub fn render_version(&self) -> String {
+        let mut parts = self.version.split('.');
+        let major = parts.next().unwrap_or("0");
+        let minor = parts.next().unwrap_or("0");
+        let same_line = if major == "0" {
+            format!(
+                "\"${{PACKAGE_FIND_VERSION_MAJOR}}\" STREQUAL \"0\" AND \"${{PACKAGE_FIND_VERSION_MINOR}}\" STREQUAL \"{}\"",
+                escape(minor)
+            )
+        } else {
+            format!(
+                "\"${{PACKAGE_FIND_VERSION_MAJOR}}\" STREQUAL \"{}\"",
+                escape(major)
+            )
+        };
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "# Generated by cargo-c: CMake package version of {}.\n",
+            self.name
+        );
+        let _ = writeln!(out, "set(PACKAGE_VERSION \"{}\")\n", escape(&self.version));
+        // Dereferences are quoted: an undefined variable must compare as
+        // empty, while unquoted `if(VAR STREQUAL ...)` compares its name.
+        let _ = writeln!(out, "if(\"${{PACKAGE_FIND_VERSION}}\" STREQUAL \"\")");
+        let _ = writeln!(out, "  set(PACKAGE_VERSION_COMPATIBLE TRUE)");
+        let _ = writeln!(
+            out,
+            "elseif(PACKAGE_FIND_VERSION VERSION_GREATER PACKAGE_VERSION)"
+        );
+        let _ = writeln!(out, "  set(PACKAGE_VERSION_COMPATIBLE FALSE)");
+        let _ = writeln!(out, "elseif({same_line})");
+        let _ = writeln!(out, "  set(PACKAGE_VERSION_COMPATIBLE TRUE)");
+        let _ = writeln!(
+            out,
+            "  if(PACKAGE_FIND_VERSION VERSION_EQUAL PACKAGE_VERSION)"
+        );
+        let _ = writeln!(out, "    set(PACKAGE_VERSION_EXACT TRUE)");
+        let _ = writeln!(out, "  endif()");
+        let _ = writeln!(out, "else()");
+        let _ = writeln!(out, "  set(PACKAGE_VERSION_COMPATIBLE FALSE)");
+        let _ = writeln!(out, "endif()");
+
+        if let Some(bits) = self.pointer_width {
+            let bytes = bits / 8;
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "if(NOT \"${{CMAKE_SIZEOF_VOID_P}}\" STREQUAL \"\" AND NOT \"${{CMAKE_SIZEOF_VOID_P}}\" STREQUAL \"{bytes}\")"
+            );
+            let _ = writeln!(
+                out,
+                "  set(PACKAGE_VERSION \"${{PACKAGE_VERSION}} ({bits}bit)\")"
+            );
+            let _ = writeln!(out, "  set(PACKAGE_VERSION_UNSUITABLE TRUE)");
+            let _ = writeln!(out, "endif()");
+        }
+        out
+    }
+}
+
+/// The native libraries of a pkg-config `Libs.private` line as CMake link
+/// items: `-lfoo` becomes `foo`, `-framework Foo` stays one item, anything
+/// else is passed through.
+pub fn link_libraries(libs: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut tokens = libs.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token == "-framework" {
+            if let Some(framework) = tokens.next() {
+                items.push(format!("-framework {framework}"));
+            }
+        } else if let Some(name) = token.strip_prefix("-l").filter(|n| !n.starts_with(':')) {
+            items.push(name.to_string());
+        } else {
+            items.push(token.to_string());
+        }
+    }
+    items
+}
+
+/// `path` with `.` dropped and `..` applied to the component before it, as
+/// the file system resolves them when no component is a symlink; a leading
+/// `..` of a relative path is kept.
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(normal.components().next_back(), Some(Component::Normal(_))) {
+                    normal.pop();
+                } else if !normal.has_root() {
+                    normal.push("..");
+                }
+            }
+            other => normal.push(other),
+        }
+    }
+    normal
+}
+
+fn forward_slashes(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Escape a value for a CMake quoted argument.
+fn escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        // A literal `;` would split the value into list items.
+        .replace(';', "\\;")
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn config(libdir: &str) -> CMakeConfig {
+        CMakeConfig {
+            name: "foo".into(),
+            namespace: "Foo".into(),
+            target: "foo".into(),
+            version: "1.2.3".into(),
+            prefix: "/usr".into(),
+            libdir: libdir.into(),
+            library_dir: libdir.into(),
+            bindir: "/usr/bin".into(),
+            stdlib: None,
+            includedir: Some("/usr/include/foo-1".into()),
+            includedir_root: "/usr/include".into(),
+            compile_flags: None,
+            requires: vec![],
+            requires_private: vec![],
+            shared: None,
+            static_lib: None,
+            pointer_width: Some(64),
+        }
+    }
+
+    fn unix_shared() -> SharedLibrary {
+        SharedLibrary::Unix {
+            file: "libfoo.so.1.2.3".into(),
+            soname: Some("libfoo.so.1".into()),
+        }
+    }
+
+    fn static_lib() -> StaticLibrary {
+        StaticLibrary {
+            file: "libfoo.a".into(),
+            link_libraries: link_libraries("-lpthread -lm -framework Security"),
+        }
+    }
+
+    #[test]
+    fn shared_and_static_targets() {
+        let mut c = config("/usr/lib/x86_64-linux-gnu");
+        c.compile_flags = Some("-DFOO_API=1 -DFOO_NO_THREADS=1".into());
+        c.shared = Some(unix_shared());
+        c.static_lib = Some(static_lib());
+        let expected = concat!(
+            "# Generated by cargo-c: CMake package configuration of foo 1.2.3.\n",
+            "\n",
+            "get_filename_component(_cargo_c_import_prefix \"${CMAKE_CURRENT_LIST_DIR}/../../../..\" ABSOLUTE)\n",
+            "\n",
+            "if(NOT TARGET Foo::foo)\n",
+            "  add_library(Foo::foo SHARED IMPORTED)\n",
+            "  set_target_properties(Foo::foo PROPERTIES\n",
+            "    INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_import_prefix}/include/foo-1\"\n",
+            "    INTERFACE_COMPILE_OPTIONS \"SHELL:-DFOO_API=1 -DFOO_NO_THREADS=1\"\n",
+            "    IMPORTED_LOCATION \"${_cargo_c_import_prefix}/lib/x86_64-linux-gnu/libfoo.so.1.2.3\"\n",
+            "    IMPORTED_SONAME \"libfoo.so.1\"\n",
+            "  )\n",
+            "endif()\n",
+            "\n",
+            "if(NOT TARGET Foo::foo-static)\n",
+            "  add_library(Foo::foo-static STATIC IMPORTED)\n",
+            "  set_target_properties(Foo::foo-static PROPERTIES\n",
+            "    INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_import_prefix}/include/foo-1\"\n",
+            "    INTERFACE_COMPILE_OPTIONS \"SHELL:-DFOO_API=1 -DFOO_NO_THREADS=1\"\n",
+            "    IMPORTED_LOCATION \"${_cargo_c_import_prefix}/lib/x86_64-linux-gnu/libfoo.a\"\n",
+            "    IMPORTED_LINK_INTERFACE_LANGUAGES \"C\"\n",
+            "    INTERFACE_LINK_LIBRARIES \"pthread;m;-framework Security\"\n",
+            "  )\n",
+            "endif()\n",
+            "\n",
+            "unset(_cargo_c_import_prefix)\n",
+        );
+        assert_eq!(c.render_config(), expected);
+        assert_eq!(
+            c.install_dir(),
+            PathBuf::from("/usr/lib/x86_64-linux-gnu/cmake/foo")
+        );
+    }
+
+    #[test]
+    fn static_only_takes_the_main_target_name() {
+        let mut c = config("/usr/lib");
+        c.static_lib = Some(static_lib());
+        let rendered = c.render_config();
+        assert!(rendered.contains("add_library(Foo::foo STATIC IMPORTED)"));
+        assert!(!rendered.contains("Foo::foo-static"));
+        assert!(!rendered.contains("SHARED"));
+        assert!(rendered.contains("\"${CMAKE_CURRENT_LIST_DIR}/../../..\""));
+    }
+
+    #[test]
+    fn windows_dll_with_import_library() {
+        let mut c = config("/usr/lib");
+        c.shared = Some(SharedLibrary::Windows {
+            dll: "foo.dll".into(),
+            import_library: "foo.dll.lib".into(),
+        });
+        let rendered = c.render_config();
+        assert!(rendered.contains("IMPORTED_LOCATION \"${_cargo_c_import_prefix}/bin/foo.dll\""));
+        assert!(rendered.contains("IMPORTED_IMPLIB \"${_cargo_c_import_prefix}/lib/foo.dll.lib\""));
+        assert!(!rendered.contains("IMPORTED_SONAME"));
+    }
+
+    #[test]
+    fn no_soname_and_no_header() {
+        let mut c = config("/usr/lib");
+        c.includedir = None;
+        c.shared = Some(SharedLibrary::Unix {
+            file: "libfoo.so".into(),
+            soname: None,
+        });
+        let rendered = c.render_config();
+        assert!(rendered.contains("IMPORTED_NO_SONAME TRUE"));
+        assert!(!rendered.contains("INTERFACE_INCLUDE_DIRECTORIES"));
+        assert!(!rendered.contains("INTERFACE_COMPILE_OPTIONS"));
+    }
+
+    #[test]
+    fn libdir_outside_the_prefix_is_absolute() {
+        let mut c = config("/opt/libs");
+        c.shared = Some(unix_shared());
+        let rendered = c.render_config();
+        assert!(rendered.contains("set(_cargo_c_import_prefix \"/usr\")"));
+        assert!(rendered.contains("IMPORTED_LOCATION \"/opt/libs/libfoo.so.1.2.3\""));
+        assert!(rendered
+            .contains("INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_import_prefix}/include/foo-1\""));
+    }
+
+    #[test]
+    fn values_are_escaped() {
+        let mut c = config("/usr/lib");
+        c.compile_flags = Some("-DFOO_NAME=\"a$b\" -DLIST=a;b".into());
+        c.shared = Some(unix_shared());
+        assert!(c
+            .render_config()
+            .contains("INTERFACE_COMPILE_OPTIONS \"SHELL:-DFOO_NAME=\\\"a\\$b\\\" -DLIST=a\\;b\""));
+    }
+
+    #[test]
+    fn repeated_options_keep_their_arguments() {
+        // Separate list items would let CMake de-duplicate the second
+        // `-include`; one SHELL: group keeps both pairs.
+        let mut c = config("/usr/lib");
+        c.compile_flags = Some(" -include a.h -include b.h ".into());
+        c.shared = Some(unix_shared());
+        assert!(c
+            .render_config()
+            .contains("INTERFACE_COMPILE_OPTIONS \"SHELL:-include a.h -include b.h\"\n"));
+        c.compile_flags = Some("  ".into());
+        assert!(!c.render_config().contains("INTERFACE_COMPILE_OPTIONS"));
+    }
+
+    #[test]
+    fn declared_pkg_config_dependencies_reach_the_targets() {
+        let mut c = config("/usr/lib");
+        c.name = "foo-1".into();
+        c.requires = module_specs("glib-2.0 >= 2.56, zlib");
+        c.requires_private = module_specs("libffi");
+        c.shared = Some(unix_shared());
+        c.static_lib = Some(static_lib());
+        let rendered = c.render_config();
+        // The enclosing find_package's REQUIRED and QUIET decide how a
+        // missing module is reported; an optional lookup ends not found.
+        assert!(rendered.contains(
+            "include(CMakeFindDependencyMacro)\nfind_dependency(PkgConfig)\n\
+             set(_cargo_c_find_args)\n\
+             if(${CMAKE_FIND_PACKAGE_NAME}_FIND_REQUIRED)\n  list(APPEND _cargo_c_find_args REQUIRED)\nendif()\n\
+             if(${CMAKE_FIND_PACKAGE_NAME}_FIND_QUIETLY)\n  list(APPEND _cargo_c_find_args QUIET)\nendif()\n"
+        ));
+        // Shared consumers: the public modules as pkg-config reports them.
+        assert!(rendered.contains(
+            "pkg_check_modules(_cargo_c_foo_1_requires ${_cargo_c_find_args} IMPORTED_TARGET \"glib-2.0>=2.56\" \"zlib\")\n\
+             if(NOT _cargo_c_foo_1_requires_FOUND)\n\
+             \x20 set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)\n"
+        ));
+        assert!(rendered.contains("  return()\nendif()\n"));
+        // Every module, private ones included: --static metadata for the
+        // static target, compile requirements for the shared one.
+        assert!(rendered.contains(
+            "pkg_check_modules(_cargo_c_foo_1_all ${_cargo_c_find_args} \"glib-2.0>=2.56\" \"zlib\" \"libffi\")\n"
+        ));
+        // `-framework X` from the static metadata stays one link item.
+        assert!(rendered.contains(
+            "foreach(_cargo_c_item IN LISTS _cargo_c_foo_1_all_STATIC_LDFLAGS)\n\
+             \x20 if(_cargo_c_framework)\n\
+             \x20   list(APPEND _cargo_c_link \"-framework ${_cargo_c_item}\")\n"
+        ));
+        // A -l library found in the metadata's own -L directories is linked
+        // by full path, so CMake knows its location for the run path.
+        assert!(rendered.contains(
+            "foreach(_cargo_c_item IN LISTS _cargo_c_foo_1_all_STATIC_LDFLAGS)\n\
+             \x20 if(_cargo_c_item MATCHES \"^-L(.+)$\")\n\
+             \x20   list(APPEND _cargo_c_dirs \"${CMAKE_MATCH_1}\")\n"
+        ));
+        assert!(rendered.contains(
+            "  elseif(_cargo_c_dirs AND _cargo_c_item MATCHES \"^-l([^:].*)$\")\n\
+             \x20   set(_cargo_c_name \"${CMAKE_MATCH_1}\")\n\
+             \x20   find_library(_cargo_c_foo_1_lib_${_cargo_c_name} NAMES \"${_cargo_c_name}\" PATHS ${_cargo_c_dirs} NO_DEFAULT_PATH)\n\
+             \x20   mark_as_advanced(_cargo_c_foo_1_lib_${_cargo_c_name})\n\
+             \x20   if(_cargo_c_foo_1_lib_${_cargo_c_name})\n\
+             \x20     list(APPEND _cargo_c_link \"${_cargo_c_foo_1_lib_${_cargo_c_name}}\")\n\
+             \x20   else()\n\
+             \x20     list(APPEND _cargo_c_link \"${_cargo_c_item}\")\n\
+             \x20   endif()\n"
+        ));
+        assert!(rendered.contains(
+            "  add_library(_cargo_c_foo_1_static_requires INTERFACE IMPORTED)\n\
+             \x20 set_target_properties(_cargo_c_foo_1_static_requires PROPERTIES\n\
+             \x20   INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_foo_1_all_STATIC_INCLUDE_DIRS}\"\n\
+             \x20   INTERFACE_COMPILE_OPTIONS \"${_cargo_c_foo_1_all_STATIC_CFLAGS_OTHER}\"\n\
+             \x20   INTERFACE_LINK_LIBRARIES \"${_cargo_c_link}\"\n"
+        ));
+        // The private modules' headers, which a public header may include,
+        // reach shared consumers without their libraries.
+        assert!(rendered.contains(
+            "  add_library(_cargo_c_foo_1_private_compile INTERFACE IMPORTED)\n\
+             \x20 set_target_properties(_cargo_c_foo_1_private_compile PROPERTIES\n\
+             \x20   INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_foo_1_all_INCLUDE_DIRS}\"\n\
+             \x20   INTERFACE_COMPILE_OPTIONS \"${_cargo_c_foo_1_all_CFLAGS_OTHER}\"\n"
+        ));
+        assert!(rendered.contains(
+            "IMPORTED_SONAME \"libfoo.so.1\"\n    INTERFACE_LINK_LIBRARIES \"PkgConfig::_cargo_c_foo_1_requires;_cargo_c_foo_1_private_compile\"\n"
+        ));
+        assert!(rendered.contains(
+            "INTERFACE_LINK_LIBRARIES \"pthread;m;-framework Security;_cargo_c_foo_1_static_requires\""
+        ));
+        // Only the lookups a built library needs are made.
+        let mut shared_public = c.clone();
+        shared_public.static_lib = None;
+        shared_public.requires_private.clear();
+        assert!(!shared_public.render_config().contains("_all"));
+        // Without declared dependencies FindPkgConfig is not needed.
+        assert!(!config("/usr/lib").render_config().contains("PkgConfig"));
+    }
+
+    #[test]
+    fn requirement_lists_split_like_pkg_config() {
+        // Commas and whitespace separate modules; an operator and its
+        // version belong to the module before them.
+        assert_eq!(
+            module_specs("dep leaf, glib-2.0 >= 2.56,zlib  libffi<4 c != 1"),
+            ["dep", "leaf", "glib-2.0>=2.56", "zlib", "libffi<4", "c!=1"]
+        );
+        assert_eq!(module_specs(" , "), Vec::<String>::new());
+        // An operator binds whatever whitespace surrounds it.
+        for spaced in ["dep >=1.0", "dep>= 1.0", "dep>=1.0", "dep  >=  1.0"] {
+            assert_eq!(module_specs(spaced), ["dep>=1.0"], "{spaced}");
+        }
+        assert_eq!(module_specs("a !=2,b<3 c"), ["a!=2", "b<3", "c"]);
+    }
+
+    #[test]
+    fn an_excluded_version_is_checked_outside_pkg_check_modules() {
+        // FindPkgConfig has no `!=`: the module is looked up without the
+        // constraint and the excluded version refused afterwards.
+        let mut c = config("/usr/lib");
+        c.requires = module_specs("dep != 1.0, zlib");
+        c.shared = Some(unix_shared());
+        let rendered = c.render_config();
+        assert!(rendered.contains(
+            "pkg_check_modules(_cargo_c_foo_requires ${_cargo_c_find_args} IMPORTED_TARGET \"dep\" \"zlib\")\n"
+        ));
+        // `!= 1.0` is `< 1.0` or `> 1.0`, both compared by pkg-config itself
+        // (CMake's VERSION_EQUAL would take 1.0beta for 1.0).
+        assert!(rendered.contains(
+            "pkg_check_modules(_cargo_c_foo_requires_excluded0_below QUIET \"dep<1.0\")\n\
+             pkg_check_modules(_cargo_c_foo_requires_excluded0_above QUIET \"dep>1.0\")\n\
+             if(NOT _cargo_c_foo_requires_excluded0_below_FOUND AND NOT _cargo_c_foo_requires_excluded0_above_FOUND)\n\
+             \x20 set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)\n\
+             \x20 set(${CMAKE_FIND_PACKAGE_NAME}_NOT_FOUND_MESSAGE \"dep 1.0 is excluded by dep != 1.0\")\n"
+        ));
+        assert!(!rendered.contains("VERSION_EQUAL \"1.0\""));
+        // No module specification handed to FindPkgConfig carries `!=`.
+        assert!(!rendered.contains("\"dep!=1.0\""));
+    }
+
+    #[test]
+    fn parent_components_do_not_shift_the_prefix() {
+        // lib/../lib64 is lib64: three levels from the configuration file.
+        let mut c = config("/usr/lib/../lib64");
+        c.static_lib = Some(static_lib());
+        let rendered = c.render_config();
+        assert!(rendered.contains("\"${CMAKE_CURRENT_LIST_DIR}/../../..\" ABSOLUTE"));
+        assert!(rendered.contains("IMPORTED_LOCATION \"${_cargo_c_import_prefix}/lib64/libfoo.a\""));
+        let mut outside = config("/opt/x/../libs");
+        outside.static_lib = Some(static_lib());
+        assert!(outside
+            .render_config()
+            .contains("IMPORTED_LOCATION \"/opt/libs/libfoo.a\""));
+    }
+
+    #[test]
+    fn pkg_config_variables_in_flags_become_installation_paths() {
+        // The generated .pc defines prefix, exec_prefix, libdir and
+        // includedir; the same references resolve to the installed paths.
+        let mut c = config("/usr/lib");
+        c.compile_flags = Some(
+            "-I${includedir}/extra -DROOT=${prefix} -DEXEC=${exec_prefix} -L${libdir} -DOTHER=${other}"
+                .into(),
+        );
+        c.shared = Some(unix_shared());
+        assert!(c.render_config().contains(
+            "INTERFACE_COMPILE_OPTIONS \"SHELL:-I${_cargo_c_import_prefix}/include/extra \
+             -DROOT=${_cargo_c_import_prefix} -DEXEC=${_cargo_c_import_prefix} \
+             -L${_cargo_c_import_prefix}/lib -DOTHER=\\${other}\""
+        ));
+    }
+
+    #[test]
+    fn version_compatibility() {
+        let version = config("/usr/lib").render_version();
+        assert!(version.contains("set(PACKAGE_VERSION \"1.2.3\")"));
+        // Quoted dereferences: an undefined variable (no version requested,
+        // no enabled language) must compare as empty, not as its own name.
+        assert!(version.contains("if(\"${PACKAGE_FIND_VERSION}\" STREQUAL \"\")"));
+        assert!(version.contains("elseif(\"${PACKAGE_FIND_VERSION_MAJOR}\" STREQUAL \"1\")"));
+        assert!(version.contains(
+            "if(NOT \"${CMAKE_SIZEOF_VOID_P}\" STREQUAL \"\" AND NOT \"${CMAKE_SIZEOF_VOID_P}\" STREQUAL \"8\")"
+        ));
+
+        let mut c = config("/usr/lib");
+        c.version = "0.4.1".into();
+        c.pointer_width = None;
+        let version = c.render_version();
+        assert!(version.contains(
+            "elseif(\"${PACKAGE_FIND_VERSION_MAJOR}\" STREQUAL \"0\" AND \"${PACKAGE_FIND_VERSION_MINOR}\" STREQUAL \"4\")"
+        ));
+        assert!(!version.contains("CMAKE_SIZEOF_VOID_P"));
+    }
+
+    #[test]
+    fn link_items() {
+        assert_eq!(
+            link_libraries(
+                "-lkernel32 ws2_32.lib -l:libstd-1.so -framework CoreFoundation -Wl,-z,now"
+            ),
+            vec![
+                "kernel32",
+                "ws2_32.lib",
+                "-l:libstd-1.so",
+                "-framework CoreFoundation",
+                "-Wl,-z,now"
+            ]
+        );
+    }
+
+    #[test]
+    fn consumer_flags_are_split_as_pkg_config_splits_them() {
+        // pkg-config splits Cflags with shell rules: quotes and backslashes
+        // keep whitespace inside one argument and are not part of it.
+        assert_eq!(
+            shell_words(r#"-DA=1  -DNAME="hello world" -I'/opt/my dir' -DB=a\ b -DC="q\"x""#)
+                .unwrap(),
+            vec![
+                "-DA=1",
+                "-DNAME=hello world",
+                "-I/opt/my dir",
+                "-DB=a b",
+                "-DC=q\"x"
+            ]
+        );
+        assert_eq!(shell_words("").unwrap(), Vec::<String>::new());
+        assert!(shell_words("-DA=\"open").is_err());
+        assert!(shell_words("-DA='open").is_err());
+    }
+
+    #[test]
+    fn config_file_names_are_lowercase() {
+        // find_package(Foo) looks for foo-config.cmake (or FooConfig.cmake).
+        assert_eq!(config_file_name("Foo"), "foo-config.cmake");
+        assert_eq!(version_file_name("Foo"), "foo-config-version.cmake");
+        assert_eq!(
+            install_dir(Path::new("/usr/lib"), "Foo"),
+            PathBuf::from("/usr/lib/cmake/Foo")
+        );
+    }
+
+    #[test]
+    fn a_deployed_dynamic_stdlib_is_linked_with_both_targets() {
+        let mut c = config("/usr/lib/plugins");
+        c.libdir = "/usr/lib".into();
+        c.shared = Some(unix_shared());
+        c.static_lib = Some(static_lib());
+        c.stdlib = Some("libstd-abc.so".into());
+        let rendered = c.render_config();
+        // The stdlib sits in libdir, not in the install_subdir of the library.
+        assert_eq!(
+            rendered
+                .matches("INTERFACE_LINK_LIBRARIES \"${_cargo_c_import_prefix}/lib/libstd-abc.so")
+                .count(),
+            1
+        );
+        assert!(rendered.contains(
+            "INTERFACE_LINK_LIBRARIES \"pthread;m;-framework Security;${_cargo_c_import_prefix}/lib/libstd-abc.so\""
+        ));
+        assert!(rendered.contains(
+            "IMPORTED_LOCATION \"${_cargo_c_import_prefix}/lib/plugins/libfoo.so.1.2.3\""
+        ));
+    }
+}

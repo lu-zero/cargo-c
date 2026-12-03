@@ -115,17 +115,19 @@ impl PkgConfig {
             format!("-l{}", capi_config.library.name),
         ];
 
-        let cflags = if capi_config.header.enabled {
+        let mut cflags = Vec::new();
+        if capi_config.header.enabled {
             let includedir = Path::new("${includedir}").join(&capi_config.header.subdirectory);
             let includedir = includedir
                 .ancestors()
                 .nth(capi_config.pkg_config.strip_include_path_components)
                 .unwrap_or_else(|| Path::new(""));
 
-            format!("-I{}", canonicalize(includedir))
-        } else {
-            String::from("")
-        };
+            cflags.push(format!("-I{}", canonicalize(includedir)));
+        }
+        if let Some(extra) = &capi_config.pkg_config.cflags {
+            cflags.push(extra.clone());
+        }
 
         PkgConfig {
             name: capi_config.pkg_config.name.clone(),
@@ -143,7 +145,7 @@ impl PkgConfig {
             requires,
             requires_private,
 
-            cflags: vec![cflags],
+            cflags,
 
             conflicts: Vec::new(),
         }
@@ -305,6 +307,7 @@ mod test {
                     version: "0.1".into(),
                     requires: Some("somelib, someotherlib".into()),
                     requires_private: Some("someprivatelib >= 1.0".into()),
+                    cflags: None,
                     strip_include_path_components: 0,
                 },
                 library: crate::build::LibraryCApiConfig {
@@ -318,6 +321,7 @@ mod test {
                     plugin: false,
                 },
                 install: Default::default(),
+                cmake: None,
             },
         );
         pkg.add_lib("-lbar").add_cflag("-DFOO");
@@ -359,6 +363,7 @@ mod test {
                     version: "0.1".into(),
                     requires: None,
                     requires_private: None,
+                    cflags: None,
                     strip_include_path_components: 0,
                 },
                 library: crate::build::LibraryCApiConfig {
@@ -372,6 +377,7 @@ mod test {
                     plugin: false,
                 },
                 install: Default::default(),
+                cmake: None,
             },
         );
 
@@ -386,6 +392,74 @@ mod test {
             "unexpected .pc contents:\n{rendered}"
         );
         assert_eq!(rendered.matches("-L${libdir} ").count(), 1);
+    }
+
+    fn config_with_cflags(header_enabled: bool, cflags: Option<&str>) -> CApiConfig {
+        CApiConfig {
+            header: crate::build::HeaderCApiConfig {
+                name: "foo".into(),
+                subdirectory: "foo-1".into(),
+                generation: false,
+                enabled: header_enabled,
+                emit_version_constants: true,
+            },
+            pkg_config: crate::build::PkgConfigCApiConfig {
+                name: "foo".into(),
+                filename: "foo".into(),
+                description: "".into(),
+                version: "0.1".into(),
+                requires: None,
+                requires_private: None,
+                cflags: cflags.map(String::from),
+                strip_include_path_components: 0,
+            },
+            library: crate::build::LibraryCApiConfig {
+                name: "foo".into(),
+                version: Version::parse("0.1.0").unwrap(),
+                install_subdir: None,
+                versioning: true,
+                version_suffix_components: None,
+                import_library: true,
+                rustflags: Vec::default(),
+                plugin: false,
+            },
+            install: Default::default(),
+            cmake: None,
+        }
+    }
+
+    #[test]
+    fn configured_cflags_follow_the_include_path() {
+        let pkg = PkgConfig::new(
+            "foo",
+            &config_with_cflags(true, Some("-DFOO_NO_BAR=1 -DFOO_API=1")),
+        );
+        assert!(
+            pkg.render()
+                .contains("Cflags: -I${includedir}/foo-1 -DFOO_NO_BAR=1 -DFOO_API=1\n"),
+            "unexpected .pc contents:\n{}",
+            pkg.render()
+        );
+    }
+
+    #[test]
+    fn configured_cflags_without_a_header() {
+        let pkg = PkgConfig::new("foo", &config_with_cflags(false, Some("-DFOO_API=1")));
+        assert!(
+            pkg.render().contains("Cflags: -DFOO_API=1\n"),
+            "unexpected .pc contents:\n{}",
+            pkg.render()
+        );
+    }
+
+    #[test]
+    fn no_configured_cflags_leaves_the_line_unchanged() {
+        assert!(PkgConfig::new("foo", &config_with_cflags(true, None))
+            .render()
+            .contains("Cflags: -I${includedir}/foo-1\n"));
+        assert!(PkgConfig::new("foo", &config_with_cflags(false, None))
+            .render()
+            .contains("Cflags: \n"));
     }
 
     mod test_canonicalize {

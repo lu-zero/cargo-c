@@ -25,6 +25,7 @@ use implib::{Flavor, ImportLibrary, MachineType};
 use semver::Version;
 
 use crate::build_targets::BuildTargets;
+use crate::cmake_config_gen::{CMakeConfig, SharedLibrary, StaticLibrary};
 use crate::install::InstallPaths;
 use crate::pkg_config_gen::PkgConfig;
 use crate::target;
@@ -105,6 +106,147 @@ fn build_pc_files(
         &format!("{filename}-uninstalled"),
         root_output,
         &pc_uninstalled,
+    )
+}
+
+/// The CMake package configuration of an installed package, from the same
+/// install paths, file names and consumer flags as its pkg-config file.
+fn cmake_config(
+    cmake: &CMakeCApiConfig,
+    capi_config: &CApiConfig,
+    build_targets: &BuildTargets,
+    paths: &InstallPaths,
+    static_libs: &str,
+    stdlib: Option<&Path>,
+    rustc_target: &target::Target,
+) -> anyhow::Result<CMakeConfig> {
+    use crate::install::{LibType, UnixLibNames};
+
+    let library_dir = paths.lib_install_dir(capi_config);
+    let versioning = capi_config.library.versioning;
+    let lib_type = LibType::from_build_targets(build_targets);
+    let is_dylib = matches!(lib_type, LibType::Dylib);
+
+    let shared = build_targets
+        .shared_lib
+        .as_ref()
+        .and_then(|_| match lib_type {
+            LibType::So | LibType::Dylib => {
+                let names = UnixLibNames::new(lib_type, &capi_config.library)?;
+                let linked = names.linked_file(versioning);
+                let soname = if is_dylib {
+                    // The install name the linker records is a path in libdir.
+                    library_dir
+                        .join(linked)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                } else {
+                    linked.to_string()
+                };
+                Some(SharedLibrary::Unix {
+                    file: names.installed_file(versioning).to_string(),
+                    soname: Some(soname),
+                })
+            }
+            LibType::Windows => {
+                // Without an import library a DLL cannot be linked.
+                if !capi_config.library.import_library {
+                    return None;
+                }
+                let import_library = build_targets.impl_lib.as_ref()?.file_name()?;
+                Some(SharedLibrary::Windows {
+                    dll: build_targets
+                        .shared_output_file_name()?
+                        .to_string_lossy()
+                        .into_owned(),
+                    import_library: import_library.to_string_lossy().into_owned(),
+                })
+            }
+        });
+
+    let static_lib = build_targets
+        .static_output_file_name()
+        .map(|file| StaticLibrary {
+            file: file.to_string_lossy().into_owned(),
+            link_libraries: crate::cmake_config_gen::link_libraries(static_libs),
+        });
+
+    let includedir = capi_config.header.enabled.then(|| {
+        let dir = paths.includedir.join(&capi_config.header.subdirectory);
+        dir.ancestors()
+            .nth(capi_config.pkg_config.strip_include_path_components)
+            .map(Path::to_path_buf)
+            .unwrap_or(dir)
+    });
+
+    let pointer_width = rustc_target.cfg.iter().find_map(|cfg| match cfg {
+        cargo_platform::Cfg::KeyPair(key, value) if key.as_str() == "target_pointer_width" => {
+            value.parse().ok()
+        }
+        _ => None,
+    });
+
+    Ok(CMakeConfig {
+        name: cmake.name.clone(),
+        namespace: cmake.namespace.clone(),
+        target: cmake.target.clone(),
+        version: capi_config.pkg_config.version.clone(),
+        prefix: paths.prefix.clone(),
+        libdir: paths.libdir.clone(),
+        // A DLL with an install_subdir is installed beside its import library.
+        bindir: if capi_config.library.install_subdir.is_some() {
+            library_dir.clone()
+        } else {
+            paths.bindir.clone()
+        },
+        library_dir,
+        stdlib: stdlib
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned()),
+        includedir,
+        includedir_root: paths.includedir.clone(),
+        // Passed whole, in pkg-config's shell syntax; refused here when that
+        // syntax is broken (an unterminated quote), as pkg-config would.
+        compile_flags: match capi_config.pkg_config.cflags.as_deref() {
+            Some(flags) => {
+                crate::cmake_config_gen::shell_words(flags)
+                    .map_err(|error| anyhow::anyhow!("pkg_config.cflags: {error}"))?;
+                Some(flags.to_owned())
+            }
+            None => None,
+        },
+        requires: crate::cmake_config_gen::module_specs(
+            capi_config.pkg_config.requires.as_deref().unwrap_or(""),
+        ),
+        requires_private: crate::cmake_config_gen::module_specs(
+            capi_config
+                .pkg_config
+                .requires_private
+                .as_deref()
+                .unwrap_or(""),
+        ),
+        shared,
+        static_lib,
+        pointer_width,
+    })
+}
+
+fn build_cmake_files(
+    ws: &Workspace,
+    root_output: &Path,
+    cmake: &CMakeConfig,
+) -> anyhow::Result<()> {
+    ws.gctx()
+        .shell()
+        .status("Building", "CMake package files")?;
+    use crate::cmake_config_gen::{config_file_name, version_file_name};
+    write(
+        root_output.join(config_file_name(&cmake.name)),
+        cmake.render_config(),
+    )?;
+    write(
+        root_output.join(version_file_name(&cmake.name)),
+        cmake.render_version(),
     )
 }
 
@@ -352,6 +494,16 @@ pub struct CApiConfig {
     pub pkg_config: PkgConfigCApiConfig,
     pub library: LibraryCApiConfig,
     pub install: InstallCApiConfig,
+    pub cmake: Option<CMakeCApiConfig>,
+}
+
+/// `[package.metadata.capi.cmake]`: the package and target names of the
+/// generated CMake package configuration.
+#[derive(Debug, Hash)]
+pub struct CMakeCApiConfig {
+    pub name: String,
+    pub namespace: String,
+    pub target: String,
 }
 
 #[derive(Debug, Hash)]
@@ -371,6 +523,7 @@ pub struct PkgConfigCApiConfig {
     pub version: String,
     pub requires: Option<String>,
     pub requires_private: Option<String>,
+    pub cflags: Option<String>,
     pub strip_include_path_components: usize,
 }
 
@@ -629,6 +782,7 @@ fn load_manifest_capi_config(
     let mut version = pkg.version().to_string();
     let mut requires = None;
     let mut requires_private = None;
+    let mut cflags = None;
     let mut strip_include_path_components = 0;
 
     if let Some(pc) = pc {
@@ -650,6 +804,9 @@ fn load_manifest_capi_config(
         if let Some(req) = pc.get("requires_private").and_then(|v| v.as_str()) {
             requires_private = Some(String::from(req));
         }
+        if let Some(flags) = pc.get("cflags").and_then(|v| v.as_str()) {
+            cflags = Some(String::from(flags));
+        }
         strip_include_path_components = pc
             .get("strip_include_path_components")
             .map(|v| v.clone().try_into())
@@ -663,6 +820,7 @@ fn load_manifest_capi_config(
         version,
         requires,
         requires_private,
+        cflags,
         strip_include_path_components,
     };
 
@@ -860,11 +1018,36 @@ fn load_manifest_capi_config(
         data: data_targets,
     };
 
+    let cmake = capi
+        .and_then(|v| v.get("cmake"))
+        .map(|cmake| {
+            let field = |key: &str| -> anyhow::Result<Option<String>> {
+                cmake
+                    .get(key)
+                    .map(|v| {
+                        v.as_str().map(String::from).with_context(|| {
+                            format!("Value for `cmake.{key}` is not a string: {v:?}")
+                        })
+                    })
+                    .transpose()
+            };
+            let name = field("name")?.unwrap_or_else(|| pkg_config.filename.clone());
+            let namespace = field("namespace")?.unwrap_or_else(|| name.clone());
+            let target = field("target")?.unwrap_or_else(|| library.name.clone());
+            anyhow::Ok(CMakeCApiConfig {
+                name,
+                namespace,
+                target,
+            })
+        })
+        .transpose()?;
+
     Ok(CApiConfig {
         header,
         pkg_config,
         library,
         install,
+        cmake,
     })
 }
 
@@ -1613,6 +1796,23 @@ pub fn cbuild(
             }
 
             build_pc_files(ws, &capi_config.pkg_config.filename, &root_output, &pc)?;
+
+            if let Some(cmake) = capi_config
+                .cmake
+                .as_ref()
+                .filter(|_| !capi_config.library.plugin)
+            {
+                let cmake = cmake_config(
+                    cmake,
+                    capi_config,
+                    build_targets,
+                    &cpkg.install_paths,
+                    &pkg_config_static_libs,
+                    cpkg.dynamic_stdlib.as_deref(),
+                    &rustc_target,
+                )?;
+                build_cmake_files(ws, &root_output, &cmake)?;
+            }
 
             if !library_types.only_staticlib() && capi_config.library.import_library {
                 let lib_name = name;

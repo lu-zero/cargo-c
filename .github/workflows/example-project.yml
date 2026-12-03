@@ -83,7 +83,7 @@ jobs:
         run: |
           set -x
           pkgconf --version
-          test "$(pkgconf --cflags example_project)" = "-I/usr/local/include/example-project-0.1"
+          test "$(pkgconf --cflags example_project)" = "-I/usr/local/include/example-project-0.1 -DEXAMPLE_PROJECT_FROM_PKG_CONFIG=1"
           test "$(pkgconf --libs example_project)" = "-L/usr/local/lib -lexample-project"
 
       - name: Test pkgconf
@@ -96,7 +96,7 @@ jobs:
           CFLAGS=$(pkgconf --cflags example_project)
           LIBS=$(pkgconf --libs example_project)
 
-          test "${CFLAGS%% }" = "-I/usr/local/include/example-project-0.1"
+          test "${CFLAGS%% }" = "-I/usr/local/include/example-project-0.1 -DEXAMPLE_PROJECT_FROM_PKG_CONFIG=1"
           test "${LIBS%% }" = "-L/usr/local/lib/${ARCHDIR} -lexample-project"
 
       - name: Test pkgconf
@@ -107,7 +107,7 @@ jobs:
           pkgconf --version
           # use --define-variable=prefix=C:/foo to test relative libdir/includedir generation
           # https://github.com/lu-zero/cargo-c/commit/76a66cd72eb4271501557eebea7060821e63b702
-          test "$(pkgconf --define-variable=prefix=C:/foo --cflags example_project)" = "-IC:/foo/include/example-project-0.1"
+          test "$(pkgconf --define-variable=prefix=C:/foo --cflags example_project)" = "-IC:/foo/include/example-project-0.1 -DEXAMPLE_PROJECT_FROM_PKG_CONFIG=1"
           test "$(pkgconf --define-variable=prefix=C:/foo --libs example_project)" = "-LC:/foo/lib -lexample-project"
 
       - name: Update dynamic linker cache
@@ -118,6 +118,18 @@ jobs:
         if: runner.os != 'Windows'
         working-directory: example-project/usage-from-c
         run: make
+
+      - name: Test usage from C (CMake package)
+        if: runner.os != 'Windows'
+        working-directory: example-project/usage-from-c
+        run: |
+          set -ex
+          for target in example-project example-project-static; do
+            cmake -S . -B "build-cmake-$target" -DCMAKE_PREFIX_PATH=/usr/local \
+              -DEXAMPLE_PROJECT_TARGET="ExampleProject::$target"
+            cmake --build "build-cmake-$target"
+            ctest --test-dir "build-cmake-$target" --output-on-failure
+          done
 
       - name: Setup Meson + Ninja
         if: runner.os == 'Windows' && matrix.toolchain-suffix == '-msvc'
@@ -140,6 +152,20 @@ jobs:
           meson setup build
           meson compile -C build
           meson test -C build
+
+      - name: Test usage from C (CMake package)
+        if: runner.os == 'Windows' && matrix.toolchain-suffix == '-msvc'
+        working-directory: example-project/usage-from-c
+        shell: bash
+        run: |
+          set -ex
+          for target in example-project example-project-static; do
+            cmake -S . -B "build-cmake-$target" -G Ninja \
+              -DCMAKE_PREFIX_PATH='${{ steps.msys2.outputs.msys2-location }}\ucrt64' \
+              -DEXAMPLE_PROJECT_TARGET="ExampleProject::$target"
+            cmake --build "build-cmake-$target"
+            ctest --test-dir "build-cmake-$target" --output-on-failure
+          done
 
   example-project-cygwin:
     runs-on: windows-latest
@@ -180,7 +206,7 @@ jobs:
         run: |
           export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
           pkgconf --version
-          test "$(pkgconf --cflags example_project)" = "-I/usr/local/include/example-project-0.1"
+          test "$(pkgconf --cflags example_project)" = "-I/usr/local/include/example-project-0.1 -DEXAMPLE_PROJECT_FROM_PKG_CONFIG=1"
           test "$(pkgconf --libs example_project)" = "-L/usr/local/lib -lexample-project"
 
       - name: Test usage from C (using Makefile)

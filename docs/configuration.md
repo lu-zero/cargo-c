@@ -48,10 +48,47 @@ version = "1.2.3"
 requires = "gstreamer-1.0, gstreamer-base-1.0"
 # Used as the Requires.private field in the pkg-config file, if defined
 requires_private = "gobject-2.0, glib-2.0 >= 2.56.0, gmodule-2.0"
+# Appended to the Cflags field after the include search path, if defined.
+# Useful for the preprocessor definitions a consumer of the headers needs.
+cflags = "-DFOO_STATIC_API=1 -DFOO_NO_THREADS=1"
 # Strip the include search path from the last n components, useful to support installing in a
 # subdirectory but then include with the path. By default it is 0.
 strip_include_path_components = 1
 ```
+
+## CMake package generation
+
+When the table is present, `<name>-config.cmake` and `<name>-config-version.cmake`
+(the name lowercased, as `find_package` looks for it) are generated and installed
+to `{libdir}/cmake/<name>`, so `find_package(<name>)` finds the library. Without
+the table nothing is generated.
+
+```toml
+[package.metadata.capi.cmake]
+# Package name for find_package(). Defaults to the pkg-config file name.
+name = "libfoo"
+# Namespace of the imported targets. Defaults to the package name.
+namespace = "Foo"
+# Imported target name. Defaults to the library name.
+target = "foo"
+```
+
+`<namespace>::<target>` is the shared library when one is built, the static one
+otherwise; when both are built, `<namespace>::<target>-static` is the static one,
+carrying the native libraries it needs. The targets carry the include path and
+`pkg_config.cflags` (one `SHELL:` group, split with the shell rules pkg-config
+uses, with `${prefix}`, `${exec_prefix}`, `${libdir}` and `${includedir}`
+resolved to the installed paths) as their interface, and a Rust standard library
+deployed with `-C prefer-dynamic` as a link dependency. The modules of
+`pkg_config.requires` are found through CMake's `FindPkgConfig`: the shared
+target links them and takes the compile requirements of `requires_private`,
+the static target links every declared module with its `--static` metadata
+(`requires_private` included). A missing module fails a
+`REQUIRED` lookup and makes an optional one report the package not found. Paths are relative to the installed
+configuration file when they lie under the prefix, so the installed tree can be
+moved. The version file accepts a request for the same major version (the same
+minor version below 1.0) that is not newer than the installed one, and refuses a
+consumer with a different pointer width.
 
 ## Library generation
 

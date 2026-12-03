@@ -8,6 +8,7 @@ use cargo_util::paths::{self, create_dir_all};
 
 use crate::build::*;
 use crate::build_targets::BuildTargets;
+use crate::cmake_config_gen;
 use crate::target::Target;
 
 pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(ws: &Workspace, from: P, to: Q) -> anyhow::Result<u64> {
@@ -159,6 +160,24 @@ impl UnixLibNames {
         }
     }
 
+    /// The file the shared library is installed as.
+    pub(crate) fn installed_file(&self, versioning: bool) -> &str {
+        if versioning {
+            &self.with_full_ver
+        } else {
+            &self.canonical
+        }
+    }
+
+    /// The name the linker records (SONAME, or the file of the install name).
+    pub(crate) fn linked_file(&self, versioning: bool) -> &str {
+        if versioning {
+            &self.with_main_ver
+        } else {
+            &self.canonical
+        }
+    }
+
     fn links(&self, install_path_lib: &Path) {
         if self.with_main_ver != self.with_full_ver {
             let mut ln_sf = std::process::Command::new("ln");
@@ -278,6 +297,29 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
                 let to = install_path_data.join(to);
                 create_dir_all(to.parent().unwrap())?;
                 copy(ws, from, to)?;
+            }
+        }
+
+        if let Some(cmake) = capi_config
+            .cmake
+            .as_ref()
+            .filter(|_| !capi_config.library.plugin)
+        {
+            ws.gctx()
+                .shell()
+                .status("Installing", "CMake package files")?;
+            // Built next to the pkg-config file.
+            let built = build_targets.pc.parent().unwrap();
+            let install_path_cmake = append_to_destdir(
+                destdir.as_deref(),
+                &cmake_config_gen::install_dir(&paths.libdir, &cmake.name),
+            );
+            create_dir_all(&install_path_cmake)?;
+            for file in [
+                cmake_config_gen::config_file_name(&cmake.name),
+                cmake_config_gen::version_file_name(&cmake.name),
+            ] {
+                copy(ws, built.join(&file), install_path_cmake.join(&file))?;
             }
         }
 
