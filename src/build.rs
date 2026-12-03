@@ -204,15 +204,34 @@ fn cmake_config(
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned()),
         includedir,
-        // Split as pkg-config splits Cflags, so a quoted argument stays one.
-        compile_options: crate::cmake_config_gen::shell_words(
-            capi_config.pkg_config.cflags.as_deref().unwrap_or(""),
-        )
-        .map_err(|error| anyhow::anyhow!("pkg_config.cflags: {error}"))?,
+        // Passed whole, in pkg-config's shell syntax; refused here when that
+        // syntax is broken (an unterminated quote), as pkg-config would.
+        compile_flags: match capi_config.pkg_config.cflags.as_deref() {
+            Some(flags) => {
+                crate::cmake_config_gen::shell_words(flags)
+                    .map_err(|error| anyhow::anyhow!("pkg_config.cflags: {error}"))?;
+                Some(flags.to_owned())
+            }
+            None => None,
+        },
+        requires: modules(capi_config.pkg_config.requires.as_deref()),
+        requires_private: modules(capi_config.pkg_config.requires_private.as_deref()),
         shared,
         static_lib,
         pointer_width,
     })
+}
+
+/// The modules of a pkg-config `Requires` value, as `PkgConfig::new` reads
+/// it: comma separated.
+fn modules(requires: Option<&str>) -> Vec<String> {
+    requires
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|module| !module.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 fn build_cmake_files(
