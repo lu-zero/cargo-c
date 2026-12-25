@@ -258,6 +258,112 @@ impl Target {
 mod test {
     use super::*;
 
+    fn target(os: &str, env: &str) -> Target {
+        Target {
+            is_target_overridden: false,
+            arch: "x86_64".into(),
+            os: os.into(),
+            env: env.into(),
+            cfg: Vec::new(),
+            target: None,
+        }
+    }
+
+    fn capi_config() -> CApiConfig {
+        CApiConfig {
+            header: crate::build::HeaderCApiConfig {
+                name: "example".into(),
+                subdirectory: "example".into(),
+                generation: true,
+                enabled: true,
+                emit_version_constants: true,
+            },
+            pkg_config: crate::build::PkgConfigCApiConfig {
+                name: "example".into(),
+                filename: "example".into(),
+                description: String::new(),
+                version: "1.2.3".into(),
+                requires: None,
+                requires_private: None,
+                strip_include_path_components: 0,
+            },
+            library: crate::build::LibraryCApiConfig {
+                name: "example".into(),
+                version: semver::Version::parse("1.2.3").unwrap(),
+                install_subdir: None,
+                versioning: true,
+                version_suffix_components: None,
+                import_library: true,
+                rustflags: Vec::new(),
+                plugin: false,
+            },
+            install: Default::default(),
+        }
+    }
+
+    #[test]
+    fn shared_object_link_args_cover_target_families() {
+        let config = capi_config();
+        let libdir = std::path::Path::new("lib");
+        let target_dir = std::path::Path::new("out");
+
+        assert_eq!(
+            target("linux", "gnu").shared_object_link_args(&config, libdir, target_dir),
+            vec!["-Wl,-soname,libexample.so.1".to_string()]
+        );
+        assert_eq!(
+            target("android", "").shared_object_link_args(&config, libdir, target_dir),
+            vec!["-Wl,-soname,libexample.so".to_string()]
+        );
+        assert!(target("none", "")
+            .shared_object_link_args(&config, libdir, target_dir)
+            .is_empty());
+        assert!(target("emscripten", "")
+            .shared_object_link_args(&config, libdir, target_dir)
+            .is_empty());
+
+        assert_eq!(
+            target("macos", "").shared_object_link_args(&config, libdir, target_dir),
+            vec![
+                "-Wl,-install_name,lib/libexample.1.dylib,-current_version,1.2.3,-compatibility_version,1".to_string(),
+                "-Wl,-headerpad_max_install_names".to_string(),
+            ]
+        );
+
+        let mut unversioned = capi_config();
+        unversioned.library.versioning = false;
+        assert_eq!(
+            target("linux", "gnu").shared_object_link_args(&unversioned, libdir, target_dir),
+            vec!["-Wl,-soname,libexample.so".to_string()]
+        );
+        assert_eq!(
+            target("ios", "").shared_object_link_args(&unversioned, libdir, target_dir),
+            vec![
+                "-Wl,-install_name,lib/libexample.dylib".to_string(),
+                "-Wl,-headerpad_max_install_names".to_string(),
+            ]
+        );
+
+        let expected_def = format!(
+            "-Wl,--output-def,{}",
+            target_dir.join("example.def").display()
+        );
+        assert_eq!(
+            target("windows", "gnu").shared_object_link_args(&config, libdir, target_dir),
+            vec![expected_def.clone()]
+        );
+        assert_eq!(
+            target("cygwin", "").shared_object_link_args(&config, libdir, target_dir),
+            vec![expected_def]
+        );
+        assert!(target("windows", "msvc")
+            .shared_object_link_args(&config, libdir, target_dir)
+            .is_empty());
+        assert!(target("solaris", "")
+            .shared_object_link_args(&config, libdir, target_dir)
+            .is_empty());
+    }
+
     #[test]
     fn family_covers_supported_oses() {
         for os in [

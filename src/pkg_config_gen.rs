@@ -177,12 +177,16 @@ impl PkgConfig {
         pc
     }
 
+    /// Rebase the initial search path onto the uninstalled prefix, preserving
+    /// any additional paths.
     pub(crate) fn uninstalled(&self, output: &Path) -> Self {
         let mut uninstalled = self.clone();
         uninstalled.prefix = output.to_path_buf();
         uninstalled.includedir = "${prefix}/include".into();
         uninstalled.libdir = "${prefix}".into();
-        uninstalled.search_paths = vec!["-L${prefix}".into()];
+        if let Some(first) = uninstalled.search_paths.first_mut() {
+            *first = "-L${prefix}".into();
+        }
 
         uninstalled
     }
@@ -365,6 +369,12 @@ mod test {
             "unexpected .pc contents:\n{rendered}"
         );
         assert_eq!(rendered.matches("-L${libdir} ").count(), 1);
+
+        let uninstalled = pkg.uninstalled(Path::new("/build")).render();
+        assert!(
+            uninstalled.contains("Libs: -L${prefix} -L${libdir} -lfoo -l:libstd-deadbeef.so\n"),
+            "unexpected uninstalled .pc contents:\n{uninstalled}"
+        );
     }
 
     #[test]
