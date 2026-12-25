@@ -1,12 +1,6 @@
-use cargo::util::command_prelude::ArgMatchesExt;
 use cargo::CliResult;
-use cargo::GlobalContext;
 
-use cargo_c::build::cbuild;
-use cargo_c::cli::{
-    apply_prefer_dynamic_override, main_cli, run_cargo_fallback, subcommand_install,
-};
-use cargo_c::config::global_context_configure;
+use cargo_c::cli::{main_cli, run_build, run_cargo_fallback, subcommand_install};
 use cargo_c::install::cinstall;
 
 fn main() -> CliResult {
@@ -27,21 +21,7 @@ fn main() -> CliResult {
         }
     };
 
-    if subcommand_args.flag("version") {
-        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-
-    apply_prefer_dynamic_override(subcommand_args);
-    let mut config = GlobalContext::default()?;
-
-    global_context_configure(&mut config, subcommand_args)?;
-
-    let mut ws = subcommand_args.workspace(&config)?;
-
-    let (packages, _) = cbuild(&mut ws, &config, subcommand_args, "release", false)?;
-
-    cinstall(&ws, &packages)?;
-
-    Ok(())
+    run_build(subcommand_args, "release", false, |ws, packages, _| {
+        Ok(cinstall(ws, packages)?)
+    })
 }
