@@ -91,19 +91,32 @@ mod install_layout_tests {
     }
 
     #[test]
-    fn layout_follows_plugin_not_install_subdir() {
+    fn layout_follows_install_subdir_not_plugin() {
         assert_eq!(
             InstallLayout::from_capi_config(&capi_config(true, Some("plugins"))),
             InstallLayout::Subdir
         );
         assert_eq!(
             InstallLayout::from_capi_config(&capi_config(false, Some("plugins"))),
-            InstallLayout::Standard
+            InstallLayout::Subdir
         );
         assert_eq!(
             InstallLayout::from_capi_config(&capi_config(false, None)),
             InstallLayout::Standard
         );
+    }
+
+    #[test]
+    fn artifact_policy_follows_plugin_not_install_subdir() {
+        assert!(installs_c_library_artifacts(&capi_config(
+            false,
+            Some("plugins")
+        )));
+        assert!(installs_c_library_artifacts(&capi_config(false, None)));
+        assert!(!installs_c_library_artifacts(&capi_config(
+            true,
+            Some("plugins")
+        )));
     }
 
     #[test]
@@ -337,11 +350,10 @@ mod unix_lib_names_tests {
     }
 }
 
-/// Where a library's artifacts go relative to `$PREFIX`.
+/// Shared-library and debug-info destination layout relative to `$PREFIX`.
 ///
-/// Derived from `plugin`, not from `install_subdir`: a regular C library may
-/// use `install_subdir` as a plugin directory (e.g. GStreamer) while still
-/// needing pkg-config files, static libraries and normal debug-info placement.
+/// This is independent of `plugin`: ordinary C libraries can also use an
+/// explicit `install_subdir`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstallLayout {
     Standard,
@@ -350,12 +362,17 @@ pub(crate) enum InstallLayout {
 
 impl InstallLayout {
     fn from_capi_config(capi_config: &CApiConfig) -> Self {
-        if capi_config.library.plugin {
+        if capi_config.library.install_subdir.is_some() {
             Self::Subdir
         } else {
             Self::Standard
         }
     }
+}
+
+/// Whether this configuration installs pkg-config and static-library artifacts.
+fn installs_c_library_artifacts(capi_config: &CApiConfig) -> bool {
+    !capi_config.library.plugin
 }
 
 /// All destdir-adjusted destinations for one package, computed once.
@@ -395,7 +412,7 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
         let dest = InstallDestinations::new(&pkg.install_paths, capi_config);
 
         create_dir_all(&dest.lib)?;
-        if dest.layout == InstallLayout::Standard {
+        if installs_c_library_artifacts(capi_config) {
             create_dir_all(&dest.pc)?;
 
             ws.gctx().shell().status("Installing", "pkg-config file")?;
@@ -426,7 +443,7 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
         }
 
         if let Some(ref static_lib) = build_targets.static_lib {
-            if dest.layout == InstallLayout::Standard {
+            if installs_c_library_artifacts(capi_config) {
                 ws.gctx().shell().status("Installing", "static library")?;
                 let file_name = build_targets.static_output_file_name().unwrap();
 
