@@ -37,6 +37,119 @@ fn append_to_destdir(destdir: Option<&Path>, path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+mod install_layout_tests {
+    use super::*;
+    use crate::build::{
+        HeaderCApiConfig, InstallCApiConfig, LibraryCApiConfig, PkgConfigCApiConfig,
+    };
+    use crate::target::Target;
+    use semver::Version;
+
+    fn capi_config(plugin: bool, install_subdir: Option<&str>) -> CApiConfig {
+        CApiConfig {
+            header: HeaderCApiConfig {
+                name: "foo".into(),
+                subdirectory: "foo".into(),
+                generation: true,
+                enabled: true,
+                emit_version_constants: true,
+            },
+            pkg_config: PkgConfigCApiConfig {
+                name: "foo".into(),
+                filename: "foo".into(),
+                description: String::new(),
+                version: "0.1.0".into(),
+                requires: None,
+                requires_private: None,
+                strip_include_path_components: 0,
+            },
+            library: LibraryCApiConfig {
+                name: "foo".into(),
+                version: Version::parse("0.1.0").unwrap(),
+                install_subdir: install_subdir.map(str::to_owned),
+                versioning: !plugin,
+                version_suffix_components: None,
+                import_library: !plugin,
+                rustflags: Vec::new(),
+                plugin,
+            },
+            install: InstallCApiConfig::default(),
+        }
+    }
+
+    fn install_paths() -> InstallPaths {
+        InstallPaths {
+            subdir_name: "foo".into(),
+            destdir: None,
+            prefix: "/usr".into(),
+            libdir: "/usr/lib".into(),
+            includedir: "/usr/include".into(),
+            datadir: "/usr/share".into(),
+            bindir: "/usr/bin".into(),
+            pkgconfigdir: "/usr/lib/pkgconfig".into(),
+        }
+    }
+
+    #[test]
+    fn layout_follows_plugin_not_install_subdir() {
+        assert_eq!(
+            InstallLayout::from_capi_config(&capi_config(true, Some("plugins"))),
+            InstallLayout::Subdir
+        );
+        assert_eq!(
+            InstallLayout::from_capi_config(&capi_config(false, Some("plugins"))),
+            InstallLayout::Standard
+        );
+        assert_eq!(
+            InstallLayout::from_capi_config(&capi_config(false, None)),
+            InstallLayout::Standard
+        );
+    }
+
+    #[test]
+    fn destinations_apply_destdir_once() {
+        let mut paths = install_paths();
+        paths.destdir = Some("/dest".into());
+        let dest = InstallDestinations::new(&paths, &capi_config(true, Some("plugins")));
+
+        assert_eq!(dest.layout, InstallLayout::Subdir);
+        assert_eq!(dest.bin, PathBuf::from("/dest/usr/bin"));
+        assert_eq!(dest.lib, PathBuf::from("/dest/usr/lib/plugins"));
+        assert_eq!(dest.plain_lib, PathBuf::from("/dest/usr/lib"));
+        assert_eq!(dest.pc, PathBuf::from("/dest/usr/lib/pkgconfig"));
+        assert_eq!(dest.include, PathBuf::from("/dest/usr/include"));
+        assert_eq!(dest.data, PathBuf::from("/dest/usr/share"));
+    }
+
+    #[test]
+    fn none_target_static_output_name_does_not_panic() {
+        let target = Target {
+            is_target_overridden: false,
+            arch: String::new(),
+            os: "none".into(),
+            env: String::new(),
+            cfg: Vec::new(),
+            target: None,
+        };
+        let build_targets = BuildTargets::new(
+            "foo",
+            &target,
+            Path::new("/out"),
+            LibraryTypes {
+                staticlib: true,
+                cdylib: false,
+                rlib: false,
+            },
+            &capi_config(false, None),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(build_targets.static_output_file_name().unwrap(), "libfoo.a");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
@@ -106,7 +219,8 @@ impl LibType {
             | ("illumos", _)
             | ("openbsd", _)
             | ("emscripten", _)
-            | ("hurd", _) => LibType::So,
+            | ("hurd", _)
+            | ("none", _) => LibType::So,
             ("macos", _) | ("ios", _) | ("tvos", _) | ("visionos", _) => LibType::Dylib,
             ("windows", _) | ("cygwin", _) => LibType::Windows,
             _ => unimplemented!("The target {}-{} is not supported yet", os, env),
@@ -232,41 +346,80 @@ mod unix_lib_names_tests {
     }
 }
 
+/// Where a library's artifacts go relative to `$PREFIX`.
+///
+/// Derived from `plugin`, not from `install_subdir`: a regular C library may
+/// use `install_subdir` as a plugin directory (e.g. GStreamer) while still
+/// needing pkg-config files, static libraries and normal debug-info placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallLayout {
+    Standard,
+    Subdir,
+}
+
+impl InstallLayout {
+    fn from_capi_config(capi_config: &CApiConfig) -> Self {
+        if capi_config.library.plugin {
+            Self::Subdir
+        } else {
+            Self::Standard
+        }
+    }
+}
+
+/// All destdir-adjusted destinations for one package, computed once.
+pub(crate) struct InstallDestinations {
+    pub layout: InstallLayout,
+    pub bin: PathBuf,
+    pub lib: PathBuf,
+    /// Toolchain-wide Rust stdlib artifacts always go in `$PREFIX/lib`.
+    pub plain_lib: PathBuf,
+    pub pc: PathBuf,
+    pub include: PathBuf,
+    pub data: PathBuf,
+}
+
+impl InstallDestinations {
+    pub(crate) fn new(paths: &InstallPaths, capi_config: &CApiConfig) -> Self {
+        let destdir = paths.destdir.as_deref();
+        Self {
+            layout: InstallLayout::from_capi_config(capi_config),
+            bin: append_to_destdir(destdir, &paths.bindir),
+            lib: append_to_destdir(destdir, &paths.lib_install_dir(capi_config)),
+            plain_lib: append_to_destdir(destdir, &paths.libdir),
+            pc: append_to_destdir(destdir, &paths.pkgconfigdir),
+            include: append_to_destdir(destdir, &paths.includedir),
+            data: append_to_destdir(destdir, &paths.datadir),
+        }
+    }
+}
+
 pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
     // The stdlib is toolchain-wide: install each artifact once per destination.
     let mut stdlib_installs: HashSet<(PathBuf, PathBuf)> = HashSet::new();
 
     for pkg in packages {
-        let paths = &pkg.install_paths;
         let capi_config = &pkg.capi_config;
         let build_targets = &pkg.build_targets;
+        let dest = InstallDestinations::new(&pkg.install_paths, capi_config);
 
-        let destdir = &paths.destdir;
-
-        let install_path_bin = append_to_destdir(destdir.as_deref(), &paths.bindir);
-        let install_path_lib =
-            append_to_destdir(destdir.as_deref(), &paths.lib_install_dir(capi_config));
-        let install_path_pc = append_to_destdir(destdir.as_deref(), &paths.pkgconfigdir);
-        let install_path_include = append_to_destdir(destdir.as_deref(), &paths.includedir);
-        let install_path_data = append_to_destdir(destdir.as_deref(), &paths.datadir);
-
-        create_dir_all(&install_path_lib)?;
-        if !capi_config.library.plugin {
-            create_dir_all(&install_path_pc)?;
+        create_dir_all(&dest.lib)?;
+        if dest.layout == InstallLayout::Standard {
+            create_dir_all(&dest.pc)?;
 
             ws.gctx().shell().status("Installing", "pkg-config file")?;
 
             copy(
                 ws,
                 &build_targets.pc,
-                install_path_pc.join(build_targets.pc.file_name().unwrap()),
+                dest.pc.join(build_targets.pc.file_name().unwrap()),
             )?;
         }
 
         if capi_config.header.enabled {
             ws.gctx().shell().status("Installing", "header file")?;
             for (from, to) in build_targets.extra.include.iter() {
-                let to = install_path_include.join(to);
+                let to = dest.include.join(to);
                 create_dir_all(to.parent().unwrap())?;
                 copy(ws, from, to)?;
             }
@@ -275,18 +428,18 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
         if !build_targets.extra.data.is_empty() {
             ws.gctx().shell().status("Installing", "data file")?;
             for (from, to) in build_targets.extra.data.iter() {
-                let to = install_path_data.join(to);
+                let to = dest.data.join(to);
                 create_dir_all(to.parent().unwrap())?;
                 copy(ws, from, to)?;
             }
         }
 
         if let Some(ref static_lib) = build_targets.static_lib {
-            if !capi_config.library.plugin {
+            if dest.layout == InstallLayout::Standard {
                 ws.gctx().shell().status("Installing", "static library")?;
                 let file_name = build_targets.static_output_file_name().unwrap();
 
-                copy(ws, static_lib, install_path_lib.join(file_name))?;
+                copy(ws, static_lib, dest.lib.join(file_name))?;
             }
         }
 
@@ -297,48 +450,45 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
             match lib_type {
                 LibType::So | LibType::Dylib => {
                     let lib = UnixLibNames::new(lib_type, &capi_config.library).unwrap();
-                    lib.install(ws, capi_config, shared_lib, &install_path_lib)?;
+                    lib.install(ws, capi_config, shared_lib, &dest.lib)?;
                 }
                 LibType::Windows => {
                     let lib_name = build_targets.shared_output_file_name().unwrap();
 
-                    if capi_config.library.install_subdir.is_none() {
-                        let install_path_bin = append_to_destdir(destdir.as_deref(), &paths.bindir);
-                        create_dir_all(&install_path_bin)?;
-
-                        copy(ws, shared_lib, install_path_bin.join(lib_name))?;
-                    } else {
-                        // We assume they are plugins, install them in the custom libdir path
-                        copy(ws, shared_lib, install_path_lib.join(lib_name))?;
+                    match dest.layout {
+                        InstallLayout::Standard => {
+                            create_dir_all(&dest.bin)?;
+                            copy(ws, shared_lib, dest.bin.join(lib_name))?;
+                        }
+                        InstallLayout::Subdir => {
+                            copy(ws, shared_lib, dest.lib.join(lib_name))?;
+                        }
                     }
                     if capi_config.library.import_library {
                         let impl_lib = build_targets.impl_lib.as_ref().unwrap();
                         let impl_lib_name = impl_lib.file_name().unwrap();
-                        copy(ws, impl_lib, install_path_lib.join(impl_lib_name))?;
+                        copy(ws, impl_lib, dest.lib.join(impl_lib_name))?;
                         let def = build_targets.def.as_ref().unwrap();
                         let def_name = def.file_name().unwrap();
-                        copy(ws, def, install_path_lib.join(def_name))?;
+                        copy(ws, def, dest.lib.join(def_name))?;
                     }
                 }
             }
         }
 
         if let Some(stdlib) = &pkg.dynamic_stdlib {
-            // The import library belongs in `$PREFIX/lib`, not in the
-            // `install_subdir`-adjusted directory used for plugin libraries.
             stdlib_installs.insert((
                 stdlib.clone(),
-                append_to_destdir(destdir.as_deref(), &paths.libdir)
-                    .join(stdlib.file_name().unwrap()),
+                dest.plain_lib.join(stdlib.file_name().unwrap()),
             ));
         }
 
         if let Some(dll) = &pkg.dynamic_stdlib_dll {
-            stdlib_installs.insert((dll.clone(), install_path_bin.join(dll.file_name().unwrap())));
+            stdlib_installs.insert((dll.clone(), dest.bin.join(dll.file_name().unwrap())));
         }
 
         if let Some(pdb) = &pkg.dynamic_stdlib_pdb {
-            stdlib_installs.insert((pdb.clone(), install_path_bin.join(pdb.file_name().unwrap())));
+            stdlib_installs.insert((pdb.clone(), dest.bin.join(pdb.file_name().unwrap())));
         }
 
         if let Some(ref debug_info) = build_targets.debug_info {
@@ -347,15 +497,13 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
                     .shell()
                     .status("Installing", "debugging information")?;
 
-                let destination_path = if capi_config.library.install_subdir.is_none() {
-                    build_targets
-                        .debug_info_file_name(&install_path_bin, &install_path_lib)
-                        .unwrap()
-                } else {
-                    // We assume they are plugins, install them in the custom libdir path
-                    build_targets
-                        .debug_info_file_name(&install_path_lib, &install_path_lib)
-                        .unwrap()
+                let destination_path = match dest.layout {
+                    InstallLayout::Standard => build_targets
+                        .debug_info_file_name(&dest.bin, &dest.lib)
+                        .unwrap(),
+                    InstallLayout::Subdir => build_targets
+                        .debug_info_file_name(&dest.lib, &dest.lib)
+                        .unwrap(),
                 };
 
                 create_dir_all(destination_path.parent().unwrap())?;
