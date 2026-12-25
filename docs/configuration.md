@@ -52,16 +52,20 @@ requires_private = "gobject-2.0, glib-2.0 >= 2.56.0, gmodule-2.0"
 # Useful for the preprocessor definitions a consumer of the headers needs.
 cflags = "-DFOO_STATIC_API=1 -DFOO_NO_THREADS=1"
 # Strip the include search path from the last n components, useful to support installing in a
-# subdirectory but then include with the path. By default it is 0.
+# subdirectory but then include with the path. By default it is 0. If the logical path is
+# exhausted, both pkg-config and CMake use the historical `/` fallback.
 strip_include_path_components = 1
 ```
 
 ## CMake package generation
 
-When the table is present, `<name>-config.cmake` and `<name>-config-version.cmake`
-(the name lowercased, as `find_package` looks for it) are generated and installed
-to `{libdir}/cmake/<name>`, so `find_package(<name>)` finds the library. Without
-the table nothing is generated.
+When the table is present for a non-plugin library, `<name>-config.cmake` and
+`<name>-config-version.cmake` (the name lowercased, as `find_package` looks for
+it) are generated and installed to `{libdir}/cmake/<name>`, so
+`find_package(<name>)` finds the library. Without the table nothing is
+generated. Plugin modules (`library.plugin = true`) are dlopened rather than
+linked and do not get CMake package files; `install_subdir` alone does not
+disable generation.
 
 ```toml
 [package.metadata.capi.cmake]
@@ -73,17 +77,27 @@ namespace = "Foo"
 target = "foo"
 ```
 
+The table must be a TOML table. `name` must be a non-empty single path
+component; `namespace` and `target` must be non-empty `::`-separated segments.
+These values may contain ASCII alphanumerics, `_`, `-`, `.` and `+`; path
+separators, empty segments and `.`/`..` components are rejected so generated
+files stay in the documented directory and target names remain valid.
+
 `<namespace>::<target>` is the shared library when one is built, the static one
 otherwise; when both are built, `<namespace>::<target>-static` is the static one,
 carrying the native libraries it needs. The targets carry the include path and
 `pkg_config.cflags` (one `SHELL:` group, split with the shell rules pkg-config
 uses, with `${prefix}`, `${exec_prefix}`, `${libdir}` and `${includedir}`
 resolved to the installed paths) as their interface, and a Rust standard library
-deployed with `-C prefer-dynamic` as a link dependency. The modules of
+deployed with `-C prefer-dynamic` as a link dependency. The `${...}` expansion
+in `pkg_config.cflags` is textual; quote a reference when its installed path may
+contain whitespace. Dependency flags also remain subject to FindPkgConfig's own
+escaping limits. The modules of
 `pkg_config.requires` are found through CMake's `FindPkgConfig`: the shared
 target links them and takes the compile requirements of `requires_private`,
-the static target links every declared module with its `--static` metadata
-(`requires_private` included). A missing module fails a `REQUIRED` lookup and
+with public and private compile requirements looked up separately so public
+options are not repeated. The static target links every declared module with
+its `--static` metadata (`requires_private` included). A missing module fails a `REQUIRED` lookup and
 makes an optional one report the package not found. Paths are relative to the
 installed configuration file when they lie under the prefix. This permits
 relocation where the platform's linker metadata also permits it; Mach-O dylibs
@@ -92,7 +106,9 @@ names. Generated configs use `SHELL:` compile-option groups and require CMake
 3.15 or newer. On Windows, a shared target is generated only when an import
 library is available. The version file accepts a request for the same major
 version (the same minor version below 1.0) that is not newer than the installed
-one, and refuses a consumer with a different pointer width.
+one, and refuses a consumer with a different pointer width. `EXACT` requires
+string equality, so `0.1 EXACT` does not accept `0.1.0`. CMake version ranges
+are rejected explicitly rather than partially honored.
 
 ## Library generation
 
