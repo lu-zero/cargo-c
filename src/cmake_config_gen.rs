@@ -279,13 +279,18 @@ impl CMakeConfig {
         })
     }
 
-    /// `_cargo_c_<name>_<kind>`, the name of a dependency lookup.
+    /// `_cargo_c_<name>_<kind>`, the name of a dependency lookup. Encode
+    /// every non-alphanumeric UTF-8 byte so distinct package names cannot
+    /// collapse to the same CMake target or variable prefix.
     fn lookup_name(&self, kind: &str) -> String {
-        let name: String = self
-            .name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
+        let mut name = String::with_capacity(self.name.len());
+        for byte in self.name.bytes() {
+            if byte.is_ascii_alphanumeric() {
+                name.push(char::from(byte));
+            } else {
+                let _ = write!(name, "_{byte:02x}");
+            }
+        }
         format!("_cargo_c_{name}_{kind}")
     }
 
@@ -396,13 +401,39 @@ impl CMakeConfig {
         }
         let _ = writeln!(out, "include(CMakeFindDependencyMacro)");
         let _ = writeln!(out, "find_dependency(PkgConfig)");
+        out.push_str(
+            r#"if(NOT COMMAND _cargo_c_group_compile_options)
+  function(_cargo_c_group_compile_options target flags_var)
+    set(_cargo_c_grouped "")
+    foreach(_cargo_c_item IN LISTS ${flags_var})
+      if(NOT _cargo_c_item STREQUAL "")
+        set(_cargo_c_quoted "${_cargo_c_item}")
+        string(REPLACE "\\" "\\\\" _cargo_c_quoted "${_cargo_c_quoted}")
+        string(REPLACE "\"" "\\\"" _cargo_c_quoted "${_cargo_c_quoted}")
+        string(REPLACE ";" "\\;" _cargo_c_quoted "${_cargo_c_quoted}")
+        string(APPEND _cargo_c_grouped " \"${_cargo_c_quoted}\"")
+      endif()
+    endforeach()
+    if(_cargo_c_grouped)
+      set_property(TARGET ${target} PROPERTY INTERFACE_COMPILE_OPTIONS "SHELL:${_cargo_c_grouped}")
+    else()
+      set_property(TARGET ${target} PROPERTY INTERFACE_COMPILE_OPTIONS "")
+    endif()
+  endfunction()
+endif()
+"#,
+        );
         let _ = writeln!(out, "set(_cargo_c_find_args)");
         let _ = writeln!(out, "if(${{CMAKE_FIND_PACKAGE_NAME}}_FIND_REQUIRED)");
         let _ = writeln!(out, "  list(APPEND _cargo_c_find_args REQUIRED)\nendif()");
         let _ = writeln!(out, "if(${{CMAKE_FIND_PACKAGE_NAME}}_FIND_QUIETLY)");
         let _ = writeln!(out, "  list(APPEND _cargo_c_find_args QUIET)\nendif()");
         if !shared.is_empty() {
-            self.lookup(out, &self.lookup_name("requires"), true, shared);
+            let prefix = self.lookup_name("requires");
+            self.lookup(out, &prefix, true, shared);
+            let target = format!("PkgConfig::{prefix}");
+            let flags = format!("{prefix}_CFLAGS_OTHER");
+            let _ = writeln!(out, "_cargo_c_group_compile_options({target} {flags})");
         }
         if self.needs_all_modules() {
             let all: Vec<String> = self
@@ -414,6 +445,11 @@ impl CMakeConfig {
             let prefix = self.lookup_name("all");
             self.lookup(out, &prefix, false, &all);
             if self.shared_private_compile() {
+                // Public modules already come through their imported target.
+                // Look up the private modules separately so their compile
+                // requirements do not repeat the public options.
+                let private_prefix = self.lookup_name("private");
+                self.lookup(out, &private_prefix, false, &self.requires_private);
                 // Compile requirements only; the libraries stay static-only.
                 let target = self.lookup_name("private_compile");
                 let _ = writeln!(out, "if(NOT TARGET {target})");
@@ -421,13 +457,11 @@ impl CMakeConfig {
                 let _ = writeln!(out, "  set_target_properties({target} PROPERTIES");
                 let _ = writeln!(
                     out,
-                    "    INTERFACE_INCLUDE_DIRECTORIES \"${{{prefix}_INCLUDE_DIRS}}\""
-                );
-                let _ = writeln!(
-                    out,
-                    "    INTERFACE_COMPILE_OPTIONS \"${{{prefix}_CFLAGS_OTHER}}\""
+                    "    INTERFACE_INCLUDE_DIRECTORIES \"${{{private_prefix}_INCLUDE_DIRS}}\""
                 );
                 let _ = writeln!(out, "  )\nendif()");
+                let flags = format!("{private_prefix}_CFLAGS_OTHER");
+                let _ = writeln!(out, "_cargo_c_group_compile_options({target} {flags})");
             }
             if self.static_lib.is_some() {
                 // `-framework X` arrives as two list items; a lone `X` would
@@ -435,7 +469,8 @@ impl CMakeConfig {
                 // The metadata's own -L directories, where a -l library is
                 // looked up as the linker would; a library found there is
                 // linked by full path, so CMake puts its directory on the
-                // run path. Others (system directories) stay -l.
+                // run path. Others use bare names so CMake selects the
+                // platform's link syntax; raw -L is retained off MSVC.
                 let _ = writeln!(out, "set(_cargo_c_dirs)");
                 let _ = writeln!(
                     out,
@@ -459,16 +494,36 @@ impl CMakeConfig {
                 let _ = writeln!(out, "  elseif(_cargo_c_item STREQUAL \"-framework\")");
                 let _ = writeln!(out, "    set(_cargo_c_framework TRUE)");
                 let lib = self.lookup_name("lib");
+                let _ = writeln!(out, "  elseif(_cargo_c_item MATCHES \"^-L(.+)$\")");
+                let _ = writeln!(out, "    if(NOT MSVC)");
                 let _ = writeln!(
                     out,
-                    "  elseif(_cargo_c_dirs AND _cargo_c_item MATCHES \"^-l([^:].*)$\")"
+                    "      list(APPEND _cargo_c_link \"${{_cargo_c_item}}\")"
                 );
+                let _ = writeln!(out, "    endif()");
+                let _ = writeln!(out, "  elseif(_cargo_c_item MATCHES \"^-l:(.+)$\")");
                 let _ = writeln!(out, "    set(_cargo_c_name \"${{CMAKE_MATCH_1}}\")");
+                let _ = writeln!(out, "    if(MSVC)");
                 let _ = writeln!(
                     out,
-                    "    find_library({lib}_${{_cargo_c_name}} NAMES \"${{_cargo_c_name}}\" PATHS ${{_cargo_c_dirs}} NO_DEFAULT_PATH)"
+                    "      list(APPEND _cargo_c_link \"${{_cargo_c_name}}\")"
                 );
-                let _ = writeln!(out, "    mark_as_advanced({lib}_${{_cargo_c_name}})");
+                let _ = writeln!(out, "    else()");
+                let _ = writeln!(
+                    out,
+                    "      list(APPEND _cargo_c_link \"${{_cargo_c_item}}\")"
+                );
+                let _ = writeln!(out, "    endif()");
+                let _ = writeln!(out, "  elseif(_cargo_c_item MATCHES \"^-l([^:].*)$\")");
+                let _ = writeln!(out, "    set(_cargo_c_name \"${{CMAKE_MATCH_1}}\")");
+                let _ = writeln!(out, "    unset({lib}_${{_cargo_c_name}} CACHE)");
+                let _ = writeln!(out, "    if(_cargo_c_dirs)");
+                let _ = writeln!(
+                    out,
+                    "      find_library({lib}_${{_cargo_c_name}} NAMES \"${{_cargo_c_name}}\" PATHS ${{_cargo_c_dirs}} NO_DEFAULT_PATH)"
+                );
+                let _ = writeln!(out, "      mark_as_advanced({lib}_${{_cargo_c_name}})");
+                let _ = writeln!(out, "    endif()");
                 let _ = writeln!(out, "    if({lib}_${{_cargo_c_name}})");
                 let _ = writeln!(
                     out,
@@ -477,7 +532,7 @@ impl CMakeConfig {
                 let _ = writeln!(out, "    else()");
                 let _ = writeln!(
                     out,
-                    "      list(APPEND _cargo_c_link \"${{_cargo_c_item}}\")"
+                    "      list(APPEND _cargo_c_link \"${{_cargo_c_name}}\")"
                 );
                 let _ = writeln!(out, "    endif()");
                 let _ = writeln!(out, "  else()");
@@ -491,12 +546,10 @@ impl CMakeConfig {
                     out,
                     "    INTERFACE_INCLUDE_DIRECTORIES \"${{{prefix}_STATIC_INCLUDE_DIRS}}\""
                 );
-                let _ = writeln!(
-                    out,
-                    "    INTERFACE_COMPILE_OPTIONS \"${{{prefix}_STATIC_CFLAGS_OTHER}}\""
-                );
                 let _ = writeln!(out, "    INTERFACE_LINK_LIBRARIES \"${{_cargo_c_link}}\"");
                 let _ = writeln!(out, "  )\nendif()");
+                let flags = format!("{prefix}_STATIC_CFLAGS_OTHER");
+                let _ = writeln!(out, "_cargo_c_group_compile_options({target} {flags})");
                 let _ = writeln!(out, "unset(_cargo_c_link)\nunset(_cargo_c_framework)");
                 let _ = writeln!(out, "unset(_cargo_c_dirs)\nunset(_cargo_c_name)");
                 let _ = writeln!(out, "unset(_cargo_c_item)");
@@ -597,7 +650,8 @@ impl CMakeConfig {
         let _ = writeln!(
             out,
             "# Generated by cargo-c: CMake package configuration of {} {}.\n",
-            self.name, self.version
+            comment_text(&self.name),
+            comment_text(&self.version)
         );
         out.push_str(&self.prefix_line());
         out.push('\n');
@@ -621,7 +675,8 @@ impl CMakeConfig {
 
     /// The version file: compatible when the requested version is not newer
     /// and has the same major version (the same minor version below 1.0),
-    /// unsuitable for a consumer with a different pointer width.
+    /// unsuitable for a consumer with a different pointer width. Version
+    /// ranges are rejected rather than partially honored.
     pub fn render_version(&self) -> String {
         let mut parts = self.version.split('.');
         let major = parts.next().unwrap_or("0");
@@ -642,12 +697,20 @@ impl CMakeConfig {
         let _ = writeln!(
             out,
             "# Generated by cargo-c: CMake package version of {}.\n",
-            self.name
+            comment_text(&self.name)
         );
         let _ = writeln!(out, "set(PACKAGE_VERSION \"{}\")\n", escape(&self.version));
         // Dereferences are quoted: an undefined variable must compare as
         // empty, while unquoted `if(VAR STREQUAL ...)` compares its name.
-        let _ = writeln!(out, "if(\"${{PACKAGE_FIND_VERSION}}\" STREQUAL \"\")");
+        // CMake version ranges need separate min/max handling; do not
+        // silently accept a version outside the requested interval.
+        let _ = writeln!(
+            out,
+            "if(NOT \"${{PACKAGE_FIND_VERSION_RANGE}}\" STREQUAL \"\")"
+        );
+        let _ = writeln!(out, "  set(PACKAGE_VERSION_COMPATIBLE FALSE)");
+        let _ = writeln!(out, "  set(PACKAGE_VERSION_UNSUITABLE TRUE)");
+        let _ = writeln!(out, "elseif(\"${{PACKAGE_FIND_VERSION}}\" STREQUAL \"\")");
         let _ = writeln!(out, "  set(PACKAGE_VERSION_COMPATIBLE TRUE)");
         let _ = writeln!(
             out,
@@ -658,7 +721,7 @@ impl CMakeConfig {
         let _ = writeln!(out, "  set(PACKAGE_VERSION_COMPATIBLE TRUE)");
         let _ = writeln!(
             out,
-            "  if(PACKAGE_FIND_VERSION VERSION_EQUAL PACKAGE_VERSION)"
+            "  if(\"${{PACKAGE_FIND_VERSION}}\" STREQUAL \"${{PACKAGE_VERSION}}\")"
         );
         let _ = writeln!(out, "    set(PACKAGE_VERSION_EXACT TRUE)");
         let _ = writeln!(out, "  endif()");
@@ -728,6 +791,11 @@ fn normalize(path: &Path) -> PathBuf {
 
 fn forward_slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// Keep generated header comments on one CMake source line.
+fn comment_text(value: &str) -> String {
+    value.replace(['\r', '\n'], " ")
 }
 
 /// Escape a value for a CMake quoted argument.
@@ -881,6 +949,27 @@ mod test {
     }
 
     #[test]
+    fn header_comments_are_sanitized() {
+        let mut c = config("/usr/lib");
+        c.version = "1.2.3\nset(INJECTED TRUE)".into();
+        let rendered = c.render_config();
+        assert_eq!(
+            rendered.lines().next(),
+            Some("# Generated by cargo-c: CMake package configuration of foo 1.2.3 set(INJECTED TRUE).")
+        );
+        assert!(!rendered.contains("\nset(INJECTED TRUE)"));
+
+        let mut c = config("/usr/lib");
+        c.name = "foo\nset(INJECTED TRUE)".into();
+        let rendered = c.render_version();
+        assert_eq!(
+            rendered.lines().next(),
+            Some("# Generated by cargo-c: CMake package version of foo set(INJECTED TRUE).")
+        );
+        assert!(!rendered.contains("\nset(INJECTED TRUE)"));
+    }
+
+    #[test]
     fn repeated_options_keep_their_arguments() {
         // Separate list items would let CMake de-duplicate the second
         // `-include`; one SHELL: group keeps both pairs.
@@ -907,66 +996,91 @@ mod test {
         // missing module is reported; an optional lookup ends not found.
         assert!(rendered.contains(
             "include(CMakeFindDependencyMacro)\nfind_dependency(PkgConfig)\n\
-             set(_cargo_c_find_args)\n\
+             if(NOT COMMAND _cargo_c_group_compile_options)\n"
+        ));
+        assert!(rendered.contains(
+            "endif()\nset(_cargo_c_find_args)\n\
              if(${CMAKE_FIND_PACKAGE_NAME}_FIND_REQUIRED)\n  list(APPEND _cargo_c_find_args REQUIRED)\nendif()\n\
              if(${CMAKE_FIND_PACKAGE_NAME}_FIND_QUIETLY)\n  list(APPEND _cargo_c_find_args QUIET)\nendif()\n"
         ));
+        assert!(rendered.contains(
+            "_cargo_c_group_compile_options(PkgConfig::_cargo_c_foo_2d1_requires _cargo_c_foo_2d1_requires_CFLAGS_OTHER)\n"
+        ));
         // Shared consumers: the public modules as pkg-config reports them.
         assert!(rendered.contains(
-            "pkg_check_modules(_cargo_c_foo_1_requires ${_cargo_c_find_args} IMPORTED_TARGET \"glib-2.0>=2.56\" \"zlib\")\n\
-             if(NOT _cargo_c_foo_1_requires_FOUND)\n\
+            "pkg_check_modules(_cargo_c_foo_2d1_requires ${_cargo_c_find_args} IMPORTED_TARGET \"glib-2.0>=2.56\" \"zlib\")\n\
+             if(NOT _cargo_c_foo_2d1_requires_FOUND)\n\
              \x20 set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)\n"
         ));
         assert!(rendered.contains("  return()\nendif()\n"));
-        // Every module, private ones included: --static metadata for the
-        // static target, compile requirements for the shared one.
+        // Every module, private ones included, supplies the static metadata.
         assert!(rendered.contains(
-            "pkg_check_modules(_cargo_c_foo_1_all ${_cargo_c_find_args} \"glib-2.0>=2.56\" \"zlib\" \"libffi\")\n"
+            "pkg_check_modules(_cargo_c_foo_2d1_all ${_cargo_c_find_args} \"glib-2.0>=2.56\" \"zlib\" \"libffi\")\n"
+        ));
+        // Shared compile requirements use a private-only lookup, since the
+        // public imported target already carries the public options.
+        assert!(rendered.contains(
+            "pkg_check_modules(_cargo_c_foo_2d1_private ${_cargo_c_find_args} \"libffi\")\n"
         ));
         // `-framework X` from the static metadata stays one link item.
         assert!(rendered.contains(
-            "foreach(_cargo_c_item IN LISTS _cargo_c_foo_1_all_STATIC_LDFLAGS)\n\
+            "foreach(_cargo_c_item IN LISTS _cargo_c_foo_2d1_all_STATIC_LDFLAGS)\n\
              \x20 if(_cargo_c_framework)\n\
              \x20   list(APPEND _cargo_c_link \"-framework ${_cargo_c_item}\")\n"
         ));
         // A -l library found in the metadata's own -L directories is linked
         // by full path, so CMake knows its location for the run path.
         assert!(rendered.contains(
-            "foreach(_cargo_c_item IN LISTS _cargo_c_foo_1_all_STATIC_LDFLAGS)\n\
+            "foreach(_cargo_c_item IN LISTS _cargo_c_foo_2d1_all_STATIC_LDFLAGS)\n\
              \x20 if(_cargo_c_item MATCHES \"^-L(.+)$\")\n\
              \x20   list(APPEND _cargo_c_dirs \"${CMAKE_MATCH_1}\")\n"
         ));
         assert!(rendered.contains(
-            "  elseif(_cargo_c_dirs AND _cargo_c_item MATCHES \"^-l([^:].*)$\")\n\
-             \x20   set(_cargo_c_name \"${CMAKE_MATCH_1}\")\n\
-             \x20   find_library(_cargo_c_foo_1_lib_${_cargo_c_name} NAMES \"${_cargo_c_name}\" PATHS ${_cargo_c_dirs} NO_DEFAULT_PATH)\n\
-             \x20   mark_as_advanced(_cargo_c_foo_1_lib_${_cargo_c_name})\n\
-             \x20   if(_cargo_c_foo_1_lib_${_cargo_c_name})\n\
-             \x20     list(APPEND _cargo_c_link \"${_cargo_c_foo_1_lib_${_cargo_c_name}}\")\n\
-             \x20   else()\n\
+            "  elseif(_cargo_c_item MATCHES \"^-L(.+)$\")\n\
+             \x20   if(NOT MSVC)\n\
              \x20     list(APPEND _cargo_c_link \"${_cargo_c_item}\")\n\
+             \x20   endif()\n\
+             \x20 elseif(_cargo_c_item MATCHES \"^-l:(.+)$\")\n\
+             \x20   set(_cargo_c_name \"${CMAKE_MATCH_1}\")\n\
+             \x20   if(MSVC)\n\
+             \x20     list(APPEND _cargo_c_link \"${_cargo_c_name}\")\n"
+        ));
+        assert!(rendered.contains(
+            "  elseif(_cargo_c_item MATCHES \"^-l([^:].*)$\")\n\
+             \x20   set(_cargo_c_name \"${CMAKE_MATCH_1}\")\n\
+             \x20   unset(_cargo_c_foo_2d1_lib_${_cargo_c_name} CACHE)\n\
+             \x20   if(_cargo_c_dirs)\n\
+             \x20     find_library(_cargo_c_foo_2d1_lib_${_cargo_c_name} NAMES \"${_cargo_c_name}\" PATHS ${_cargo_c_dirs} NO_DEFAULT_PATH)\n\
+             \x20     mark_as_advanced(_cargo_c_foo_2d1_lib_${_cargo_c_name})\n\
+             \x20   endif()\n\
+             \x20   if(_cargo_c_foo_2d1_lib_${_cargo_c_name})\n\
+             \x20     list(APPEND _cargo_c_link \"${_cargo_c_foo_2d1_lib_${_cargo_c_name}}\")\n\
+             \x20   else()\n\
+             \x20     list(APPEND _cargo_c_link \"${_cargo_c_name}\")\n\
              \x20   endif()\n"
         ));
         assert!(rendered.contains(
-            "  add_library(_cargo_c_foo_1_static_requires INTERFACE IMPORTED)\n\
-             \x20 set_target_properties(_cargo_c_foo_1_static_requires PROPERTIES\n\
-             \x20   INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_foo_1_all_STATIC_INCLUDE_DIRS}\"\n\
-             \x20   INTERFACE_COMPILE_OPTIONS \"${_cargo_c_foo_1_all_STATIC_CFLAGS_OTHER}\"\n\
-             \x20   INTERFACE_LINK_LIBRARIES \"${_cargo_c_link}\"\n"
+            "  add_library(_cargo_c_foo_2d1_static_requires INTERFACE IMPORTED)\n\
+             \x20 set_target_properties(_cargo_c_foo_2d1_static_requires PROPERTIES\n\
+             \x20   INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_foo_2d1_all_STATIC_INCLUDE_DIRS}\"\n\
+             \x20   INTERFACE_LINK_LIBRARIES \"${_cargo_c_link}\"\n\
+             \x20 )\nendif()\n\
+             _cargo_c_group_compile_options(_cargo_c_foo_2d1_static_requires _cargo_c_foo_2d1_all_STATIC_CFLAGS_OTHER)\n"
         ));
         // The private modules' headers, which a public header may include,
         // reach shared consumers without their libraries.
         assert!(rendered.contains(
-            "  add_library(_cargo_c_foo_1_private_compile INTERFACE IMPORTED)\n\
-             \x20 set_target_properties(_cargo_c_foo_1_private_compile PROPERTIES\n\
-             \x20   INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_foo_1_all_INCLUDE_DIRS}\"\n\
-             \x20   INTERFACE_COMPILE_OPTIONS \"${_cargo_c_foo_1_all_CFLAGS_OTHER}\"\n"
+            "  add_library(_cargo_c_foo_2d1_private_compile INTERFACE IMPORTED)\n\
+             \x20 set_target_properties(_cargo_c_foo_2d1_private_compile PROPERTIES\n\
+             \x20   INTERFACE_INCLUDE_DIRECTORIES \"${_cargo_c_foo_2d1_private_INCLUDE_DIRS}\"\n\
+             \x20 )\nendif()\n\
+             _cargo_c_group_compile_options(_cargo_c_foo_2d1_private_compile _cargo_c_foo_2d1_private_CFLAGS_OTHER)\n"
         ));
         assert!(rendered.contains(
-            "IMPORTED_SONAME \"libfoo.so.1\"\n    INTERFACE_LINK_LIBRARIES \"PkgConfig::_cargo_c_foo_1_requires;_cargo_c_foo_1_private_compile\"\n"
+            "IMPORTED_SONAME \"libfoo.so.1\"\n    INTERFACE_LINK_LIBRARIES \"PkgConfig::_cargo_c_foo_2d1_requires;_cargo_c_foo_2d1_private_compile\"\n"
         ));
         assert!(rendered.contains(
-            "INTERFACE_LINK_LIBRARIES \"pthread;m;-framework Security;_cargo_c_foo_1_static_requires\""
+            "INTERFACE_LINK_LIBRARIES \"pthread;m;-framework Security;_cargo_c_foo_2d1_static_requires\""
         ));
         // Only the lookups a built library needs are made.
         let mut shared_public = c.clone();
@@ -1074,7 +1188,10 @@ mod test {
         assert!(version.contains("set(PACKAGE_VERSION \"1.2.3\")"));
         // Quoted dereferences: an undefined variable (no version requested,
         // no enabled language) must compare as empty, not as its own name.
-        assert!(version.contains("if(\"${PACKAGE_FIND_VERSION}\" STREQUAL \"\")"));
+        assert!(version.contains("if(NOT \"${PACKAGE_FIND_VERSION_RANGE}\" STREQUAL \"\")"));
+        assert!(version.contains("elseif(\"${PACKAGE_FIND_VERSION}\" STREQUAL \"\")"));
+        assert!(version.contains("if(\"${PACKAGE_FIND_VERSION}\" STREQUAL \"${PACKAGE_VERSION}\")"));
+        assert!(!version.contains("VERSION_EQUAL PACKAGE_VERSION"));
         assert!(version.contains("elseif(\"${PACKAGE_FIND_VERSION_MAJOR}\" STREQUAL \"1\")"));
         assert!(version.contains(
             "if(NOT \"${CMAKE_SIZEOF_VOID_P}\" STREQUAL \"\" AND NOT \"${CMAKE_SIZEOF_VOID_P}\" STREQUAL \"8\")"
@@ -1124,6 +1241,30 @@ mod test {
         assert_eq!(shell_words("").unwrap(), Vec::<String>::new());
         assert!(shell_words("-DA=\"open").is_err());
         assert!(shell_words("-DA='open").is_err());
+    }
+
+    #[test]
+    fn dependency_lookup_names_do_not_collide() {
+        let mut hyphen = config("/usr/lib");
+        hyphen.name = "foo-bar".into();
+        let mut underscore = config("/usr/lib");
+        underscore.name = "foo_bar".into();
+        assert_eq!(
+            hyphen.lookup_name("requires"),
+            "_cargo_c_foo_2dbar_requires"
+        );
+        assert_eq!(
+            underscore.lookup_name("requires"),
+            "_cargo_c_foo_5fbar_requires"
+        );
+        assert_ne!(
+            hyphen.lookup_name("requires"),
+            underscore.lookup_name("requires")
+        );
+
+        let mut unicode = config("/usr/lib");
+        unicode.name = "fø".into();
+        assert_eq!(unicode.lookup_name("all"), "_cargo_c_f_c3_b8_all");
     }
 
     #[test]

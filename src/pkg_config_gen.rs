@@ -57,6 +57,16 @@ fn canonicalize<P: AsRef<Path>>(path: P) -> String {
     }
 }
 
+/// Strip include-path components for both pkg-config and CMake. The
+/// historical pkg-config fallback is an empty path, which `canonicalize`
+/// renders as `/`; return that path directly for the CMake consumer too.
+pub(crate) fn strip_include_path(path: &Path, components: usize) -> PathBuf {
+    match path.ancestors().nth(components) {
+        Some(path) if !path.as_os_str().is_empty() => path.to_path_buf(),
+        _ => PathBuf::from("/"),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PkgConfig {
     prefix: PathBuf,
@@ -118,10 +128,10 @@ impl PkgConfig {
         let mut cflags = Vec::new();
         if capi_config.header.enabled {
             let includedir = Path::new("${includedir}").join(&capi_config.header.subdirectory);
-            let includedir = includedir
-                .ancestors()
-                .nth(capi_config.pkg_config.strip_include_path_components)
-                .unwrap_or_else(|| Path::new(""));
+            let includedir = strip_include_path(
+                &includedir,
+                capi_config.pkg_config.strip_include_path_components,
+            );
 
             cflags.push(format!("-I{}", canonicalize(includedir)));
         }
@@ -297,6 +307,26 @@ impl PkgConfig {
 mod test {
     use super::*;
     use semver::Version;
+
+    #[test]
+    fn include_path_stripping_has_a_shared_fallback() {
+        let path = Path::new("/usr/include/foo");
+        assert_eq!(
+            strip_include_path(path, 0),
+            PathBuf::from("/usr/include/foo")
+        );
+        assert_eq!(strip_include_path(path, 1), PathBuf::from("/usr/include"));
+        assert_eq!(strip_include_path(path, 3), PathBuf::from("/"));
+        assert_eq!(strip_include_path(path, 99), PathBuf::from("/"));
+        assert_eq!(
+            strip_include_path(Path::new("${includedir}/foo"), 2),
+            PathBuf::from("/")
+        );
+        assert_eq!(
+            strip_include_path(Path::new("${includedir}/foo"), 99),
+            PathBuf::from("/")
+        );
+    }
 
     fn sample_capi_config(install_subdir: Option<&str>) -> CApiConfig {
         CApiConfig {

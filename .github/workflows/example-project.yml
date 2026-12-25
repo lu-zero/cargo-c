@@ -128,7 +128,7 @@ jobs:
             cmake -S . -B "build-cmake-$target" -DCMAKE_PREFIX_PATH=/usr/local \
               -DEXAMPLE_PROJECT_TARGET="ExampleProject::$target"
             cmake --build "build-cmake-$target"
-            ctest --test-dir "build-cmake-$target" --output-on-failure
+            cmake -E chdir "build-cmake-$target" ctest --output-on-failure
           done
 
       - name: Setup Meson + Ninja
@@ -164,7 +164,7 @@ jobs:
               -DCMAKE_PREFIX_PATH='${{ steps.msys2.outputs.msys2-location }}\ucrt64' \
               -DEXAMPLE_PROJECT_TARGET="ExampleProject::$target"
             cmake --build "build-cmake-$target"
-            ctest --test-dir "build-cmake-$target" --output-on-failure
+            cmake -E chdir "build-cmake-$target" ctest --output-on-failure
           done
 
   example-project-cygwin:

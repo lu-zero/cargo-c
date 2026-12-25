@@ -108,6 +108,19 @@ fn build_pc_files(
     )
 }
 
+fn cmake_includedir(includedir: &Path, subdirectory: &str, components: usize) -> PathBuf {
+    // pkg-config walks the logical ${includedir} path, which has fewer
+    // ancestors than the absolute installation path. If that logical walk
+    // reaches its fallback, do not let the absolute walk produce a different
+    // directory; otherwise retain the established absolute-path result.
+    let logical = Path::new("${includedir}").join(subdirectory);
+    if crate::pkg_config_gen::strip_include_path(&logical, components) == Path::new("/") {
+        return PathBuf::from("/");
+    }
+    let dir = includedir.join(subdirectory);
+    crate::pkg_config_gen::strip_include_path(&dir, components)
+}
+
 /// The CMake package configuration of an installed package, from the same
 /// install paths, file names and consumer flags as its pkg-config file.
 fn cmake_config(
@@ -180,11 +193,11 @@ fn cmake_config(
         });
 
     let includedir = capi_config.header.enabled.then(|| {
-        let dir = paths.includedir.join(&capi_config.header.subdirectory);
-        dir.ancestors()
-            .nth(capi_config.pkg_config.strip_include_path_components)
-            .map(Path::to_path_buf)
-            .unwrap_or(dir)
+        cmake_includedir(
+            &paths.includedir,
+            &capi_config.header.subdirectory,
+            capi_config.pkg_config.strip_include_path_components,
+        )
     });
 
     let pointer_width = rustc_target.cfg.iter().find_map(|cfg| match cfg {
@@ -1040,6 +1053,68 @@ fn resolve_install_config(
     })
 }
 
+fn valid_cmake_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+'))
+}
+
+fn validate_cmake_name(name: &str) -> anyhow::Result<()> {
+    if name == "." || name == ".." || !valid_cmake_segment(name) {
+        anyhow::bail!(
+            "Value for `cmake.name` must be a non-empty single path component containing only ASCII alphanumerics, `_`, `-`, `.` or `+`: {name:?}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_cmake_target(value: &str, key: &str) -> anyhow::Result<()> {
+    if value
+        .split("::")
+        .any(|segment| segment == "." || segment == ".." || !valid_cmake_segment(segment))
+    {
+        anyhow::bail!(
+            "Value for `cmake.{key}` must contain non-empty `::`-separated segments containing only ASCII alphanumerics, `_`, `-`, `.` or `+`: {value:?}"
+        );
+    }
+    Ok(())
+}
+
+fn resolve_cmake_config(
+    cmake: Option<&toml::Value>,
+    pkg_config: &PkgConfigCApiConfig,
+    library: &LibraryCApiConfig,
+) -> anyhow::Result<Option<CMakeCApiConfig>> {
+    let Some(cmake) = cmake else {
+        return Ok(None);
+    };
+    let table = cmake
+        .as_table()
+        .with_context(|| format!("Value for `cmake` is not a table: {cmake:?}"))?;
+    let field = |key: &str| -> anyhow::Result<Option<String>> {
+        table
+            .get(key)
+            .map(|v| {
+                v.as_str()
+                    .map(String::from)
+                    .with_context(|| format!("Value for `cmake.{key}` is not a string: {v:?}"))
+            })
+            .transpose()
+    };
+    let name = field("name")?.unwrap_or_else(|| pkg_config.filename.clone());
+    let namespace = field("namespace")?.unwrap_or_else(|| name.clone());
+    let target = field("target")?.unwrap_or_else(|| library.name.clone());
+    validate_cmake_name(&name)?;
+    validate_cmake_target(&namespace, "namespace")?;
+    validate_cmake_target(&target, "target")?;
+    Ok(Some(CMakeCApiConfig {
+        name,
+        namespace,
+        target,
+    }))
+}
+
 fn load_manifest_capi_config(
     pkg: &Package,
     rustc_target: &target::Target,
@@ -1083,29 +1158,7 @@ fn load_manifest_capi_config(
     apply_plugin_header_policy(&mut header, capi, library.plugin);
     let install = resolve_install_config(name, &header, capi)?;
 
-    let cmake = capi
-        .and_then(|v| v.get("cmake"))
-        .map(|cmake| {
-            let field = |key: &str| -> anyhow::Result<Option<String>> {
-                cmake
-                    .get(key)
-                    .map(|v| {
-                        v.as_str().map(String::from).with_context(|| {
-                            format!("Value for `cmake.{key}` is not a string: {v:?}")
-                        })
-                    })
-                    .transpose()
-            };
-            let name = field("name")?.unwrap_or_else(|| pkg_config.filename.clone());
-            let namespace = field("namespace")?.unwrap_or_else(|| name.clone());
-            let target = field("target")?.unwrap_or_else(|| library.name.clone());
-            anyhow::Ok(CMakeCApiConfig {
-                name,
-                namespace,
-                target,
-            })
-        })
-        .transpose()?;
+    let cmake = resolve_cmake_config(capi.and_then(|v| v.get("cmake")), &pkg_config, &library)?;
 
     Ok(CApiConfig {
         header,
@@ -2226,6 +2279,23 @@ mod tests {
     }
 
     #[test]
+    fn cmake_include_stripping_uses_logical_pkg_config_root() {
+        for (components, expected) in [
+            (0, "/usr/include/foo/bar"),
+            (1, "/usr/include/foo"),
+            (2, "/usr/include"),
+            (3, "/"),
+            (99, "/"),
+        ] {
+            assert_eq!(
+                cmake_includedir(Path::new("/usr/include"), "foo/bar", components),
+                PathBuf::from(expected),
+                "components={components}"
+            );
+        }
+    }
+
+    #[test]
     fn cmake_config_soname_matches_target_linker() {
         let paths = InstallPaths {
             subdir_name: "example".into(),
@@ -2462,6 +2532,68 @@ mod tests {
         library.plugin = true;
         library.name = "pam_cgroup".into();
         assert_eq!(library.unix_basename(), "pam_cgroup");
+    }
+
+    #[test]
+    fn manifest_cmake_config_is_validated() {
+        let pkg_config = PkgConfigCApiConfig {
+            name: "foo".into(),
+            filename: "foo".into(),
+            description: String::new(),
+            version: "1.2.3".into(),
+            requires: None,
+            requires_private: None,
+            cflags: None,
+            strip_include_path_components: 0,
+        };
+        let library = make_test_library_config("1.2.3");
+        let resolve =
+            |value: &toml::Value| resolve_cmake_config(Some(value), &pkg_config, &library);
+
+        let defaults = toml::Value::Table(Default::default());
+        let parsed = resolve(&defaults).unwrap().unwrap();
+        assert_eq!(parsed.name, "foo");
+        assert_eq!(parsed.namespace, "foo");
+        assert_eq!(parsed.target, "example");
+
+        let custom = toml::from_str::<toml::Value>(
+            "name = \"Foo-1\"\nnamespace = \"Foo::Bar\"\ntarget = \"foo+bar\"",
+        )
+        .unwrap();
+        let parsed = resolve(&custom).unwrap().unwrap();
+        assert_eq!(parsed.name, "Foo-1");
+        assert_eq!(parsed.namespace, "Foo::Bar");
+        assert_eq!(parsed.target, "foo+bar");
+
+        let non_table = toml::Value::String("foo".into());
+        assert!(resolve(&non_table)
+            .unwrap_err()
+            .to_string()
+            .contains("not a table"));
+
+        for (source, key) in [
+            ("name = \"\"", "name"),
+            ("name = \".\"", "name"),
+            ("name = \"..\"", "name"),
+            ("name = \"../evil\"", "name"),
+            ("name = \"foo/bar\"", "name"),
+            ("namespace = \"Foo::\"", "namespace"),
+            ("namespace = \"Foo::..\"", "namespace"),
+            ("namespace = \"Foo Bar\"", "namespace"),
+            ("target = \"\"", "target"),
+            ("target = \"bad;target\"", "target"),
+            ("name = 1", "name"),
+        ] {
+            let value = toml::from_str::<toml::Value>(source).unwrap();
+            let error = resolve(&value).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("cmake.{key}")),
+                "unexpected error for {source}: {error}"
+            );
+        }
+        assert!(resolve_cmake_config(None, &pkg_config, &library)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
