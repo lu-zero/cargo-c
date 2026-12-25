@@ -1194,16 +1194,90 @@ fn dynamic_stdlib_link_flag(path: &Path) -> String {
     }
 }
 
-#[derive(Debug, Default)]
-struct DynamicStdlib {
-    /// `prefer-dynamic` is in effect for the built shared library.
-    enabled: bool,
+/// Explicit resolution of the dynamic-stdlib decision.
+///
+/// Precedence: `--prefer-dynamic` CLI override, then the effective rustflags
+/// of the root units. Every root unit is observed so conflicting flags cannot
+/// silently vanish behind a first-root-wins rule.
+#[derive(Debug)]
+struct DynamicStdlibDecision {
+    cli_override: Option<bool>,
     /// The value found in the effective rustflags, before any CLI override.
     detected: Option<bool>,
+    /// Root units disagree about `-C prefer-dynamic`.
+    conflicting_roots: bool,
     /// `-C panic=abort` is in effect: incompatible with a dynamic stdlib.
     panic_abort: bool,
     /// The std dylib artifacts found in the toolchain sysroot.
     source: StdlibArtifacts,
+}
+
+impl DynamicStdlibDecision {
+    fn new(cli_override: Option<bool>) -> Self {
+        Self {
+            cli_override,
+            detected: None,
+            conflicting_roots: false,
+            panic_abort: false,
+            source: StdlibArtifacts::default(),
+        }
+    }
+
+    /// Observe one root's effective rustflags; returns whether `prefer-dynamic`
+    /// applies to that root.
+    fn observe(&mut self, flags: &[String]) -> bool {
+        let detected = prefer_dynamic_from_flags(flags);
+        match (self.detected, detected) {
+            (Some(first), Some(value)) if first != value => self.conflicting_roots = true,
+            (None, Some(value)) => self.detected = Some(value),
+            _ => {}
+        }
+        self.panic_abort |= panic_abort_from_flags(flags);
+        self.cli_override.or(detected).unwrap_or(false)
+    }
+
+    fn enabled(&self) -> bool {
+        self.cli_override.or(self.detected).unwrap_or(false)
+    }
+
+    /// Warnings emitted for the resolved decision, in a stable order.
+    fn warnings(&self, library_types: LibraryTypes, crt_static: bool) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let enabled = self.enabled();
+
+        if enabled && library_types.only_staticlib() {
+            warnings.push("`prefer-dynamic` has no effect on a staticlib: the Rust standard library is always linked statically".into());
+        }
+        if enabled && crt_static {
+            warnings.push("`prefer-dynamic` cannot be combined with `--crt-static`: a static C runtime cannot supply a dynamic standard library".into());
+        }
+        if enabled && self.panic_abort {
+            warnings.push(
+                "`prefer-dynamic` cannot be combined with `-C panic=abort`: \
+                 the dynamic standard library is built with unwinding"
+                    .into(),
+            );
+        }
+        if let (Some(overridden), Some(detected)) = (self.cli_override, self.detected) {
+            if overridden != detected {
+                warnings.push(format!(
+                    "--prefer-dynamic={overridden} overrides the value `{detected}` from the effective rustflags"
+                ));
+            }
+        }
+        if self.conflicting_roots {
+            warnings.push("root units have conflicting `-C prefer-dynamic` rustflags; the first root's value is used for deployment".into());
+        }
+        if enabled && self.source.library.is_none() {
+            warnings.push(
+                "cannot find a dynamic Rust standard library in the sysroot: \
+                 the built library may fail to load at runtime"
+                    .into(),
+            );
+        }
+
+        warnings
+    }
 }
 
 fn compile_with_exec(
@@ -1212,7 +1286,7 @@ fn compile_with_exec(
     rustc_target: &target::Target,
     root_output: &Path,
     args: &ArgMatches,
-) -> CargoResult<(CompileOutcome, DynamicStdlib)> {
+) -> CargoResult<(CompileOutcome, DynamicStdlibDecision)> {
     let parse_pass_output = cargo::diagnostics::passes::emit_parse_diagnostics(
         ws,
         cargo::diagnostics::rules::PARSE_PASS_RULES,
@@ -1223,8 +1297,7 @@ fn compile_with_exec(
     let mut bcx = create_bcx(ws, options, &interner, logger.as_ref())?;
     let unit_graph = &bcx.unit_graph;
     let extra_compiler_args = &mut bcx.extra_compiler_args;
-    let cli_prefer_dynamic = args.get_one::<bool>("prefer_dynamic").copied();
-    let mut dynamic = DynamicStdlib::default();
+    let mut dynamic = DynamicStdlibDecision::new(args.get_one::<bool>("prefer_dynamic").copied());
 
     for unit in bcx.roots.iter() {
         let pkg = &unit.pkg;
@@ -1240,14 +1313,9 @@ fn compile_with_exec(
             .unwrap_or_default();
         // cargo-c's own rustflags are injected after cargo's flags and win.
         effective_flags.extend(pkg_rustflags.iter().cloned());
-        let detected = prefer_dynamic_from_flags(&effective_flags);
-        if dynamic.detected.is_none() {
-            dynamic.detected = detected;
-            dynamic.enabled = cli_prefer_dynamic.or(detected).unwrap_or(false);
-        }
-        dynamic.panic_abort |= panic_abort_from_flags(&effective_flags);
+        let enabled_for_unit = dynamic.observe(&effective_flags);
 
-        if dynamic.enabled && dynamic.source.library.is_none() && dynamic.source.dll.is_none() {
+        if dynamic.enabled() && dynamic.source.library.is_none() && dynamic.source.dll.is_none() {
             if let Some(info) = target_info {
                 dynamic.source = dynamic_stdlib_in(&info.sysroot_target_libdir);
             }
@@ -1272,7 +1340,7 @@ fn compile_with_exec(
             leaf_args.push("target-feature=+crt-static".into());
         }
 
-        if needs_dyld_shared_cache_opt_out(&rustc_target.os, dynamic.enabled) {
+        if needs_dyld_shared_cache_opt_out(&rustc_target.os, enabled_for_unit) {
             leaf_args.push("-C".into());
             leaf_args.push("link-arg=-Wl,-not_for_dyld_shared_cache".into());
         }
@@ -1578,35 +1646,8 @@ pub fn cbuild(
         compile_with_exec(ws, &compile_opts, &rustc_target, &root_output, args)?;
     compile_opts.build_config.force_rebuild = previous_force_rebuild;
 
-    let cli_override = args.get_one::<bool>("prefer_dynamic").copied();
-    if dynamic.enabled && library_types.only_staticlib() {
-        ws.gctx()
-            .shell()
-            .warn("`prefer-dynamic` has no effect on a staticlib: the Rust standard library is always linked statically")?;
-    }
-    if dynamic.enabled && args.flag("crt_static") {
-        ws.gctx()
-            .shell()
-            .warn("`prefer-dynamic` cannot be combined with `--crt-static`: a static C runtime cannot supply a dynamic standard library")?;
-    }
-    if dynamic.enabled && dynamic.panic_abort {
-        ws.gctx().shell().warn(
-            "`prefer-dynamic` cannot be combined with `-C panic=abort`: \
-             the dynamic standard library is built with unwinding",
-        )?;
-    }
-    if let (Some(overridden), Some(detected)) = (cli_override, dynamic.detected) {
-        if overridden != detected {
-            ws.gctx().shell().warn(format!(
-                "--prefer-dynamic={overridden} overrides the value `{detected}` from the effective rustflags"
-            ))?;
-        }
-    }
-    if dynamic.enabled && dynamic.source.library.is_none() {
-        ws.gctx().shell().warn(
-            "cannot find a dynamic Rust standard library in the sysroot: \
-             the built library may fail to load at runtime",
-        )?;
+    for warning in dynamic.warnings(library_types, args.flag("crt_static")) {
+        ws.gctx().shell().warn(warning)?;
     }
 
     let outputs = match outcome {
@@ -1618,7 +1659,7 @@ pub fn cbuild(
     };
 
     let empty_stdlib = StdlibArtifacts::default();
-    let deployed_stdlib = if dynamic.enabled && library_types.cdylib {
+    let deployed_stdlib = if dynamic.enabled() && library_types.cdylib {
         &dynamic.source
     } else {
         &empty_stdlib
@@ -2075,6 +2116,74 @@ mod tests {
             prefer_dynamic_from_flags(&flags(&["-Cprefer-dynamic=no", "-Cprefer-dynamic=on"])),
             Some(true)
         );
+    }
+
+    #[test]
+    fn dynamic_stdlib_decision_cli_override_and_warnings() {
+        let flags = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let mut decision = DynamicStdlibDecision::new(Some(false));
+
+        assert!(!decision.observe(&flags(&["-Cprefer-dynamic=yes", "-Cpanic=abort"])));
+        assert_eq!(decision.detected, Some(true));
+        assert!(!decision.enabled());
+
+        let warnings = decision.warnings(
+            LibraryTypes {
+                staticlib: true,
+                cdylib: true,
+                rlib: false,
+            },
+            true,
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("--prefer-dynamic=false overrides the value `true`"));
+    }
+
+    #[test]
+    fn dynamic_stdlib_decision_reports_conflicting_roots() {
+        let flags = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let mut decision = DynamicStdlibDecision::new(None);
+
+        assert!(decision.observe(&flags(&["-Cprefer-dynamic=yes"])));
+        assert!(!decision.observe(&flags(&["-Cprefer-dynamic=no"])));
+        assert!(decision.conflicting_roots);
+        assert!(decision.enabled());
+        assert!(decision
+            .warnings(
+                LibraryTypes {
+                    staticlib: false,
+                    cdylib: true,
+                    rlib: false,
+                },
+                false
+            )
+            .iter()
+            .any(|w| w.contains("conflicting")));
+    }
+
+    #[test]
+    fn dynamic_stdlib_decision_reports_incompatibilities() {
+        let flags = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let mut decision = DynamicStdlibDecision::new(None);
+
+        assert!(decision.observe(&flags(&["-C", "prefer-dynamic", "-Cpanic=abort"])));
+        let warnings = decision.warnings(
+            LibraryTypes {
+                staticlib: true,
+                cdylib: false,
+                rlib: false,
+            },
+            true,
+        );
+        assert_eq!(warnings.len(), 4);
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("no effect on a staticlib")));
+        assert!(warnings.iter().any(|w| w.contains("--crt-static")));
+        assert!(warnings.iter().any(|w| w.contains("panic=abort")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("cannot find a dynamic Rust standard library")));
     }
 
     #[test]
