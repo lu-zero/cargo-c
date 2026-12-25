@@ -246,6 +246,13 @@ fn write_implib<W: std::io::Write + std::io::Seek>(
     Ok(w)
 }
 
+/// State of the cargo-c cache file for one package, resolved before compiling.
+#[derive(Debug)]
+enum CacheState {
+    Valid { static_libs: String },
+    Stale,
+}
+
 #[derive(Debug)]
 struct FingerPrint {
     id: PackageId,
@@ -325,10 +332,13 @@ impl FingerPrint {
         Ok(cache)
     }
 
-    fn is_valid(&self) -> bool {
+    /// Resolve the on-disk cache into an explicit state before compilation.
+    fn state(&self) -> CacheState {
         match (self.load_previous(), self.hash()) {
-            (Ok(prev), Ok(Some(current))) => prev.hash == current,
-            _ => false,
+            (Ok(prev), Ok(Some(current))) if prev.hash == current => CacheState::Valid {
+                static_libs: prev.static_libs,
+            },
+            _ => CacheState::Stale,
         }
     }
 
@@ -906,10 +916,37 @@ fn compile_options(
     Ok(compile_opts)
 }
 
+/// Facts gathered while compiling, handed to the post-build phase once.
+#[derive(Debug, Default)]
+struct BuildOutputs {
+    ran: bool,
+    link_line: HashMap<PackageId, String>,
+    out_dirs: HashMap<PackageId, PathBuf>,
+}
+
+/// The compile phase either emitted a graph/dry-run without invoking rustc,
+/// or ran rustc and produced outputs for the post-build phase.
+#[derive(Debug)]
+enum CompileOutcome {
+    UnitGraph,
+    DryRun,
+    Compiled(BuildOutputs),
+}
+
 #[derive(Default)]
 struct Exec {
     ran: AtomicBool,
     link_line: Mutex<HashMap<PackageId, String>>,
+}
+
+impl Exec {
+    fn outputs(&self, out_dirs: HashMap<PackageId, PathBuf>) -> BuildOutputs {
+        BuildOutputs {
+            ran: self.ran.load(Ordering::Relaxed),
+            link_line: self.link_line.lock().unwrap().clone(),
+            out_dirs,
+        }
+    }
 }
 
 use cargo::CargoResult;
@@ -1172,11 +1209,10 @@ struct DynamicStdlib {
 fn compile_with_exec(
     ws: &Workspace<'_>,
     options: &CompileOptions,
-    exec: &Arc<dyn Executor>,
     rustc_target: &target::Target,
     root_output: &Path,
     args: &ArgMatches,
-) -> CargoResult<(HashMap<PackageId, PathBuf>, DynamicStdlib)> {
+) -> CargoResult<(CompileOutcome, DynamicStdlib)> {
     let parse_pass_output = cargo::diagnostics::passes::emit_parse_diagnostics(
         ws,
         cargo::diagnostics::rules::PARSE_PASS_RULES,
@@ -1250,16 +1286,18 @@ fn compile_with_exec(
 
     if options.build_config.unit_graph {
         unit_graph::emit_serialized_unit_graph(&bcx.roots, &bcx.unit_graph, ws.gctx())?;
-        return Ok((HashMap::new(), dynamic));
+        return Ok((CompileOutcome::UnitGraph, dynamic));
     }
     cargo::workspace::gc::auto_gc(bcx.gctx);
     let cx = cargo::compiler::BuildRunner::new(&bcx)?;
 
-    let r = if options.build_config.dry_run {
-        cx.dry_run()?
-    } else {
-        cx.compile(exec)?
-    };
+    if options.build_config.dry_run {
+        cx.dry_run()?;
+        return Ok((CompileOutcome::DryRun, dynamic));
+    }
+
+    let exec = Arc::new(Exec::default());
+    let r = cx.compile(&(exec.clone() as Arc<dyn Executor>))?;
 
     if ws.gctx().warning_handling()? == WarningHandling::Deny
         && (r.lint_warning_count + parse_pass_output.lint_warning_count) > 0
@@ -1288,7 +1326,7 @@ fn compile_with_exec(
         })
         .collect();
 
-    Ok((out_dirs, dynamic))
+    Ok((CompileOutcome::Compiled(exec.outputs(out_dirs)), dynamic))
 }
 
 #[derive(Debug)]
@@ -1353,6 +1391,24 @@ impl CPackage {
             dynamic_stdlib_pdb: None,
             finger_print,
         })
+    }
+
+    /// Transition a prepared package to its built state. `cbuild` calls this
+    /// for every returned package; `cinstall` and `ctest` expect built packages.
+    fn finish_build(
+        &mut self,
+        static_libs: String,
+        dynamic_stdlib: &StdlibArtifacts,
+        out_dir: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        self.finger_print.static_libs = static_libs;
+        self.dynamic_stdlib.clone_from(&dynamic_stdlib.library);
+        self.dynamic_stdlib_dll.clone_from(&dynamic_stdlib.dll);
+        self.dynamic_stdlib_pdb.clone_from(&dynamic_stdlib.pdb);
+        self.build_targets
+            .extra
+            .setup(&self.capi_config, &self.root_path, out_dir)?;
+        Ok(())
     }
 }
 
@@ -1487,7 +1543,7 @@ pub fn cbuild(
         .join(profiles.get_dir_name());
 
     let mut members = Vec::new();
-    let mut pristine = false;
+    let mut cache_states = Vec::new();
 
     let requested: Vec<_> = compile_opts
         .spec
@@ -1506,23 +1562,21 @@ pub fn cbuild(
     for m in ws.members_mut().filter(|p| is_relevant_package(p)) {
         let cpkg = CPackage::from_package(m, args, library_types, &rustc_target, &root_output)?;
 
-        pristine |= cpkg.finger_print.load_previous().is_err() || !cpkg.finger_print.is_valid();
-
+        cache_states.push(cpkg.finger_print.state());
         members.push(cpkg);
     }
 
-    // If the cache is somehow missing force a full rebuild;
-    compile_opts.build_config.force_rebuild |= pristine;
+    let pristine = cache_states
+        .iter()
+        .any(|state| matches!(state, CacheState::Stale));
 
-    let exec = Arc::new(Exec::default());
-    let (out_dirs, dynamic) = compile_with_exec(
-        ws,
-        &compile_opts,
-        &(exec.clone() as Arc<dyn Executor>),
-        &rustc_target,
-        &root_output,
-        args,
-    )?;
+    // If the cache is somehow missing force a full rebuild; restore the
+    // previous value afterwards so subsequent tests do not trigger a rebuild.
+    let previous_force_rebuild = compile_opts.build_config.force_rebuild;
+    compile_opts.build_config.force_rebuild |= pristine;
+    let (outcome, dynamic) =
+        compile_with_exec(ws, &compile_opts, &rustc_target, &root_output, args)?;
+    compile_opts.build_config.force_rebuild = previous_force_rebuild;
 
     let cli_override = args.get_one::<bool>("prefer_dynamic").copied();
     if dynamic.enabled && library_types.only_staticlib() {
@@ -1555,22 +1609,43 @@ pub fn cbuild(
         )?;
     }
 
-    let deploy_stdlib = dynamic.enabled && library_types.cdylib;
-    let dynamic_stdlib = deploy_stdlib
-        .then(|| dynamic.source.library.clone())
-        .flatten();
-    let dynamic_stdlib_dll = deploy_stdlib.then(|| dynamic.source.dll.clone()).flatten();
-    let dynamic_stdlib_pdb = deploy_stdlib.then(|| dynamic.source.pdb.clone()).flatten();
+    let outputs = match outcome {
+        // No rustc ran, so there are no artifacts or cache entries to process.
+        CompileOutcome::UnitGraph | CompileOutcome::DryRun => {
+            return Ok((members, compile_opts));
+        }
+        CompileOutcome::Compiled(outputs) => outputs,
+    };
 
-    for cpkg in members.iter_mut() {
-        let out_dir = out_dirs.get(&cpkg.finger_print.id).map(|p| p.as_path());
-        cpkg.dynamic_stdlib.clone_from(&dynamic_stdlib);
-        cpkg.dynamic_stdlib_dll.clone_from(&dynamic_stdlib_dll);
-        cpkg.dynamic_stdlib_pdb.clone_from(&dynamic_stdlib_pdb);
+    let empty_stdlib = StdlibArtifacts::default();
+    let deployed_stdlib = if dynamic.enabled && library_types.cdylib {
+        &dynamic.source
+    } else {
+        &empty_stdlib
+    };
 
-        cpkg.build_targets
-            .extra
-            .setup(&cpkg.capi_config, &cpkg.root_path, out_dir)?;
+    for (cpkg, cache_state) in members.iter_mut().zip(&cache_states) {
+        let out_dir = outputs
+            .out_dirs
+            .get(&cpkg.finger_print.id)
+            .map(|p| p.as_path());
+        let (pkg_config_static_libs, static_libs) = if outputs.ran {
+            if library_types.only_cdylib() {
+                (String::new(), String::new())
+            } else if let Some(libs) = outputs.link_line.get(&cpkg.finger_print.id) {
+                (static_libraries(libs, &rustc_target), libs.clone())
+            } else {
+                (String::new(), String::new())
+            }
+        } else {
+            // No new build: recover static_libs from the cache resolved earlier.
+            match cache_state {
+                CacheState::Valid { static_libs } => (String::new(), static_libs.clone()),
+                CacheState::Stale => (String::new(), String::new()),
+            }
+        };
+
+        cpkg.finish_build(static_libs, deployed_stdlib, out_dir)?;
 
         if cpkg.capi_config.header.generation {
             let mut header_name = PathBuf::from(&cpkg.capi_config.header.name);
@@ -1579,26 +1654,10 @@ pub fn cbuild(
             let to = Path::new(&cpkg.capi_config.header.subdirectory).join(&header_name);
             cpkg.build_targets.extra.include.push((from, to));
         }
-    }
 
-    if pristine {
-        // restore the default to make sure the tests do not trigger a second rebuild.
-        compile_opts.build_config.force_rebuild = false;
-    }
-
-    let new_build = exec.ran.load(Ordering::Relaxed);
-
-    for cpkg in members.iter_mut() {
-        // it is a new build, build the additional files and update update the cache
-        if new_build {
+        // A new build generates the auxiliary files and updates the cache.
+        if outputs.ran {
             let name = &cpkg.capi_config.library.name;
-            let (pkg_config_static_libs, static_libs) = if library_types.only_cdylib() {
-                (String::new(), String::new())
-            } else if let Some(libs) = exec.link_line.lock().unwrap().get(&cpkg.finger_print.id) {
-                (static_libraries(libs, &rustc_target), libs.to_string())
-            } else {
-                (String::new(), String::new())
-            };
             let capi_config = &cpkg.capi_config;
             let build_targets = &cpkg.build_targets;
 
@@ -1694,13 +1753,8 @@ pub fn cbuild(
                 }
             }
 
-            // This can be supplied to Rust, so it must be in
-            // linker-native syntax
-            cpkg.finger_print.static_libs = static_libs;
+            // `static_libs` in the cache is in linker-native syntax.
             cpkg.finger_print.store()?;
-        } else {
-            // It is not a new build, recover the static_libs value from the cache
-            cpkg.finger_print.static_libs = cpkg.finger_print.load_previous()?.static_libs;
         }
 
         ws.gctx().shell().verbose(|s| {
@@ -1783,6 +1837,95 @@ mod tests {
             rustflags: vec![],
             plugin: false,
         }
+    }
+
+    #[test]
+    fn cache_state_tracks_fingerprint_validity() {
+        use cargo::workspace::SourceId;
+
+        let dir = std::env::temp_dir().join(format!("cargo-c-cache-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let static_lib = dir.join("libfoo.a");
+        std::fs::write(&static_lib, b"contents").unwrap();
+        std::fs::write(dir.join("foo.h"), b"header").unwrap();
+
+        let capi_config = CApiConfig {
+            header: HeaderCApiConfig {
+                name: "foo".into(),
+                subdirectory: "foo".into(),
+                generation: true,
+                enabled: true,
+                emit_version_constants: true,
+            },
+            pkg_config: PkgConfigCApiConfig {
+                name: "foo".into(),
+                filename: "foo".into(),
+                description: String::new(),
+                version: "0.1.0".into(),
+                requires: None,
+                requires_private: None,
+                strip_include_path_components: 0,
+            },
+            library: LibraryCApiConfig {
+                name: "foo".into(),
+                version: Version::parse("0.1.0").unwrap(),
+                install_subdir: None,
+                versioning: true,
+                version_suffix_components: None,
+                import_library: true,
+                rustflags: Vec::new(),
+                plugin: false,
+            },
+            install: InstallCApiConfig::default(),
+        };
+        let install_paths = InstallPaths {
+            subdir_name: "foo".into(),
+            destdir: None,
+            prefix: "/usr".into(),
+            libdir: "/usr/lib".into(),
+            includedir: "/usr/include".into(),
+            datadir: "/usr/share".into(),
+            bindir: "/usr/bin".into(),
+            pkgconfigdir: "/usr/lib/pkgconfig".into(),
+        };
+        let rustc_target = target::Target::new(Some("x86_64-unknown-linux-gnu"), false).unwrap();
+        let build_targets = BuildTargets::new(
+            "foo",
+            &rustc_target,
+            &dir,
+            LibraryTypes {
+                staticlib: true,
+                cdylib: false,
+                rlib: false,
+            },
+            &capi_config,
+            false,
+        )
+        .unwrap();
+        let id = PackageId::new(
+            "foo".into(),
+            Version::parse("0.1.0").unwrap(),
+            SourceId::for_path(&dir).unwrap(),
+        );
+        let mut fp = FingerPrint::new(&id, &dir, &build_targets, &install_paths, &capi_config);
+
+        assert!(matches!(fp.state(), CacheState::Stale));
+
+        fp.static_libs = "-lc".into();
+        fp.store().unwrap();
+        assert!(matches!(
+            fp.state(),
+            CacheState::Valid { static_libs } if static_libs == "-lc"
+        ));
+
+        std::fs::write(fp.path(), "hash = \"0\"\nstatic_libs = \"-lc\"\n").unwrap();
+        assert!(matches!(fp.state(), CacheState::Stale));
+
+        fp.store().unwrap();
+        std::fs::remove_file(&static_lib).unwrap();
+        assert!(matches!(fp.state(), CacheState::Stale));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
