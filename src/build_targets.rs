@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::build::{CApiConfig, InstallTarget, LibraryTypes};
 use crate::install::LibType;
-use crate::target::Target;
+use crate::target::{Target, TargetFamily};
 
 #[derive(Debug, Default, Clone)]
 pub struct ExtraTargets {
@@ -163,20 +163,19 @@ impl FileNames {
         targetdir: &Path,
         use_meson_naming_convention: bool,
     ) -> Option<Self> {
-        let (shared_lib, static_lib, impl_lib, debug_info, def) = match target.os.as_str() {
-            "none" | "linux" | "freebsd" | "dragonfly" | "netbsd" | "android" | "haiku"
-            | "illumos" | "openbsd" | "emscripten" | "hurd" => {
+        let (shared_lib, static_lib, impl_lib, debug_info, def) = match target.family()? {
+            TargetFamily::Elf => {
                 let static_lib = targetdir.join(format!("lib{lib_name}.a"));
                 let shared_lib = targetdir.join(format!("lib{lib_name}.so"));
                 (shared_lib, static_lib, None, None, None)
             }
-            "macos" | "ios" | "tvos" | "visionos" => {
+            TargetFamily::Apple => {
                 let static_lib = targetdir.join(format!("lib{lib_name}.a"));
                 let shared_lib = targetdir.join(format!("lib{lib_name}.dylib"));
                 let pdb = Some(targetdir.join(format!("lib{lib_name}.dSYM")));
                 (shared_lib, static_lib, None, pdb, None)
             }
-            "windows" | "cygwin" => {
+            TargetFamily::Windows | TargetFamily::Cygwin => {
                 let shared_lib = targetdir.join(format!("{lib_name}.dll"));
                 let def = targetdir.join(format!("{lib_name}.def"));
 
@@ -201,7 +200,6 @@ impl FileNames {
                     (shared_lib, static_lib, Some(impl_lib), None, Some(def))
                 }
             }
-            _ => return None,
         };
 
         Some(Self {

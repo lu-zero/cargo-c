@@ -22,7 +22,33 @@ pub struct Target {
     pub cfg: Vec<Cfg>,
 }
 
+/// Platform family shared by naming, install layout, linker args and warnings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetFamily {
+    Elf,
+    Apple,
+    Windows,
+    Cygwin,
+}
+
+impl TargetFamily {
+    pub(crate) fn from_os(os: &str) -> Option<Self> {
+        match os {
+            "none" | "linux" | "freebsd" | "dragonfly" | "netbsd" | "android" | "haiku"
+            | "illumos" | "openbsd" | "emscripten" | "hurd" => Some(Self::Elf),
+            "macos" | "ios" | "tvos" | "visionos" => Some(Self::Apple),
+            "windows" => Some(Self::Windows),
+            "cygwin" => Some(Self::Cygwin),
+            _ => None,
+        }
+    }
+}
+
 impl Target {
+    pub(crate) fn family(&self) -> Option<TargetFamily> {
+        TargetFamily::from_os(&self.os)
+    }
+
     pub fn new<T: AsRef<std::ffi::OsStr> + AsRef<str>>(
         target: Option<T>,
         is_target_overridden: bool,
@@ -106,47 +132,45 @@ impl Target {
 
         let sover = capi_config.library.sover();
 
-        if os == "android" {
-            lines.push(format!("-Wl,-soname,{unix_name}.so"));
-        } else if os == "linux"
-            || os == "freebsd"
-            || os == "dragonfly"
-            || os == "netbsd"
-            || os == "haiku"
-            || os == "illumos"
-            || os == "openbsd"
-            || os == "hurd"
-        {
-            lines.push(if capi_config.library.versioning {
-                format!("-Wl,-soname,{unix_name}.so.{sover}")
-            } else {
-                format!("-Wl,-soname,{unix_name}.so")
-            });
-        } else if os == "macos" || os == "ios" || os == "tvos" || os == "visionos" {
-            let line = if capi_config.library.versioning {
-                format!("-Wl,-install_name,{1}/{0}.{5}.dylib,-current_version,{2}.{3}.{4},-compatibility_version,{5}",
-                        unix_name, libdir.display(), major, minor, patch, sover)
-            } else {
-                format!(
-                    "-Wl,-install_name,{1}/{0}.dylib",
-                    unix_name,
-                    libdir.display()
-                )
-            };
-            lines.push(line);
-            // Enable larger LC_RPATH and install_name entries
-            lines.push("-Wl,-headerpad_max_install_names".to_string());
-        } else if (os == "windows" && env == "gnu") || (os == "cygwin") {
-            // This is only set up to work on GNU toolchain versions of Rust
-            lines.push(format!(
+        match self.family() {
+            Some(TargetFamily::Elf) => match os.as_str() {
+                "android" => lines.push(format!("-Wl,-soname,{unix_name}.so")),
+                // `none` and Emscripten don't support soname or other dynamic
+                // linking flags (yet). See:
+                // https://github.com/emscripten-core/emscripten/blob/3.1.39/emcc.py#L92-L94
+                "none" | "emscripten" => {}
+                _ => lines.push(if capi_config.library.versioning {
+                    format!("-Wl,-soname,{unix_name}.so.{sover}")
+                } else {
+                    format!("-Wl,-soname,{unix_name}.so")
+                }),
+            },
+            Some(TargetFamily::Apple) => {
+                let line = if capi_config.library.versioning {
+                    format!("-Wl,-install_name,{1}/{0}.{5}.dylib,-current_version,{2}.{3}.{4},-compatibility_version,{5}",
+                            unix_name, libdir.display(), major, minor, patch, sover)
+                } else {
+                    format!(
+                        "-Wl,-install_name,{1}/{0}.dylib",
+                        unix_name,
+                        libdir.display()
+                    )
+                };
+                lines.push(line);
+                // Enable larger LC_RPATH and install_name entries
+                lines.push("-Wl,-headerpad_max_install_names".to_string());
+            }
+            // This is only set up to work on GNU toolchain versions of Rust.
+            Some(TargetFamily::Windows) if env == "gnu" => lines.push(format!(
                 "-Wl,--output-def,{}",
                 target_dir.join(format!("{lib_name}.def")).display()
-            ));
+            )),
+            Some(TargetFamily::Cygwin) => lines.push(format!(
+                "-Wl,--output-def,{}",
+                target_dir.join(format!("{lib_name}.def")).display()
+            )),
+            _ => {}
         }
-
-        // Emscripten doesn't support soname or other dynamic linking flags (yet).
-        // See: https://github.com/emscripten-core/emscripten/blob/3.1.39/emcc.py#L92-L94
-        // else if os == "emscripten"
 
         lines
     }
@@ -227,5 +251,38 @@ impl Target {
             return "develop/headers".into();
         }
         "include".into()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn family_covers_supported_oses() {
+        for os in [
+            "none",
+            "linux",
+            "freebsd",
+            "dragonfly",
+            "netbsd",
+            "android",
+            "haiku",
+            "illumos",
+            "openbsd",
+            "emscripten",
+            "hurd",
+        ] {
+            assert_eq!(TargetFamily::from_os(os), Some(TargetFamily::Elf), "{os}");
+        }
+        for os in ["macos", "ios", "tvos", "visionos"] {
+            assert_eq!(TargetFamily::from_os(os), Some(TargetFamily::Apple), "{os}");
+        }
+        assert_eq!(
+            TargetFamily::from_os("windows"),
+            Some(TargetFamily::Windows)
+        );
+        assert_eq!(TargetFamily::from_os("cygwin"), Some(TargetFamily::Cygwin));
+        assert_eq!(TargetFamily::from_os("solaris"), None);
     }
 }

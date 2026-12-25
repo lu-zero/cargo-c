@@ -8,7 +8,7 @@ use cargo_util::paths::{self, create_dir_all};
 
 use crate::build::*;
 use crate::build_targets::BuildTargets;
-use crate::target::Target;
+use crate::target::{Target, TargetFamily};
 
 pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(ws: &Workspace, from: P, to: Q) -> anyhow::Result<u64> {
     ws.gctx().shell().verbose(|shell| {
@@ -206,24 +206,15 @@ pub(crate) enum LibType {
 impl LibType {
     pub(crate) fn from_build_targets(build_targets: &BuildTargets) -> Self {
         let target = &build_targets.target;
-        let os = &target.os;
-        let env = &target.env;
-
-        match (os.as_str(), env.as_str()) {
-            ("linux", _)
-            | ("freebsd", _)
-            | ("dragonfly", _)
-            | ("netbsd", _)
-            | ("android", _)
-            | ("haiku", _)
-            | ("illumos", _)
-            | ("openbsd", _)
-            | ("emscripten", _)
-            | ("hurd", _)
-            | ("none", _) => LibType::So,
-            ("macos", _) | ("ios", _) | ("tvos", _) | ("visionos", _) => LibType::Dylib,
-            ("windows", _) | ("cygwin", _) => LibType::Windows,
-            _ => unimplemented!("The target {}-{} is not supported yet", os, env),
+        match target.family() {
+            Some(TargetFamily::Elf) => LibType::So,
+            Some(TargetFamily::Apple) => LibType::Dylib,
+            Some(TargetFamily::Windows | TargetFamily::Cygwin) => LibType::Windows,
+            None => unimplemented!(
+                "The target {}-{} is not supported yet",
+                target.os,
+                target.env
+            ),
         }
     }
 }
