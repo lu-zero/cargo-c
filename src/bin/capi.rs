@@ -1,11 +1,9 @@
-use cargo_c::build::{cbuild, ctest};
+use cargo_c::build::ctest;
 use cargo_c::cli::*;
-use cargo_c::config::*;
 use cargo_c::install::cinstall;
 
 use cargo::util::command_prelude::flag;
-use cargo::util::command_prelude::ArgMatchesExt;
-use cargo::{CliResult, GlobalContext};
+use cargo::CliResult;
 
 use clap::*;
 
@@ -49,31 +47,14 @@ fn main() -> CliResult {
         }
     };
 
-    if subcommand_args.flag("version") {
-        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-
-    apply_prefer_dynamic_override(subcommand_args);
-    let mut config = GlobalContext::default()?;
-
-    global_context_configure(&mut config, subcommand_args)?;
-
-    let mut ws = subcommand_args.workspace(&config)?;
-
-    let (packages, compile_opts) = cbuild(
-        &mut ws,
-        &config,
+    run_build(
         subcommand_args,
         default_profile,
         build_tests,
-    )?;
-
-    if cmd == "install" {
-        cinstall(&ws, &packages)?;
-    } else if cmd == "test" {
-        ctest(&ws, subcommand_args, &packages, compile_opts)?;
-    }
-
-    Ok(())
+        |ws, packages, compile_opts| match cmd {
+            "install" => Ok(cinstall(ws, packages)?),
+            "test" => ctest(ws, subcommand_args, packages, compile_opts),
+            _ => Ok(()),
+        },
+    )
 }

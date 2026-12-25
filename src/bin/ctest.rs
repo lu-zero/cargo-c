@@ -1,8 +1,7 @@
-use cargo::util::command_prelude::*;
+use cargo::CliResult;
 
-use cargo_c::build::*;
-use cargo_c::cli::{apply_prefer_dynamic_override, main_cli, run_cargo_fallback, subcommand_test};
-use cargo_c::config::*;
+use cargo_c::build::ctest;
+use cargo_c::cli::{main_cli, run_build, run_cargo_fallback, subcommand_test};
 
 fn main() -> CliResult {
     let subcommand = subcommand_test("ctest");
@@ -23,19 +22,10 @@ fn main() -> CliResult {
         }
     };
 
-    if subcommand_args.flag("version") {
-        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-
-    apply_prefer_dynamic_override(subcommand_args);
-    let mut config = GlobalContext::default()?;
-
-    global_context_configure(&mut config, subcommand_args)?;
-
-    let mut ws = subcommand_args.workspace(&config)?;
-
-    let (packages, compile_opts) = cbuild(&mut ws, &config, subcommand_args, "dev", true)?;
-
-    ctest(&ws, subcommand_args, &packages, compile_opts)
+    run_build(
+        subcommand_args,
+        "dev",
+        true,
+        |ws, packages, compile_opts| ctest(ws, subcommand_args, packages, compile_opts),
+    )
 }

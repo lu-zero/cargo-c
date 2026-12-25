@@ -2,9 +2,11 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use camino::Utf8PathBuf;
+use cargo::ops::CompileOptions;
 use cargo::util::command_prelude::{flag, heading, multi_opt, opt};
-use cargo::util::command_prelude::{get_ws_member_candidates, CommandExt};
-use cargo::util::{style, CliError, CliResult};
+use cargo::util::command_prelude::{get_ws_member_candidates, ArgMatchesExt, CommandExt};
+use cargo::util::{style, CliError, CliResult, GlobalContext};
+use cargo::workspace::Workspace;
 
 use cargo_util::{ProcessBuilder, ProcessError};
 
@@ -12,6 +14,8 @@ use clap::builder::{StringValueParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, Parser};
 use clap_complete::ArgValueCandidates;
 
+use crate::build::{cbuild, CPackage};
+use crate::config::global_context_configure;
 use crate::target::Target;
 
 // TODO: convert to a function using cargo opt()
@@ -299,6 +303,40 @@ pub fn apply_prefer_dynamic_override(args: &ArgMatches) {
         flags.push_str(&format!("-C prefer-dynamic={value}"));
         std::env::set_var("RUSTFLAGS", flags);
     }
+}
+
+/// Shared command bootstrap for every cargo-c binary.
+///
+/// Ordering matters: `--prefer-dynamic` must be applied to the environment
+/// before `GlobalContext::default()` snapshots it. Keeping the sequence here
+/// prevents the binaries from drifting apart.
+pub fn run_build(
+    subcommand_args: &ArgMatches,
+    default_profile: &str,
+    build_tests: bool,
+    after_build: impl FnOnce(&Workspace, &[CPackage], CompileOptions) -> CliResult,
+) -> CliResult {
+    if subcommand_args.flag("version") {
+        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    apply_prefer_dynamic_override(subcommand_args);
+    let mut config = GlobalContext::default()?;
+
+    global_context_configure(&mut config, subcommand_args)?;
+
+    let mut ws = subcommand_args.workspace(&config)?;
+
+    let (packages, compile_opts) = cbuild(
+        &mut ws,
+        &config,
+        subcommand_args,
+        default_profile,
+        build_tests,
+    )?;
+
+    after_build(&ws, &packages, compile_opts)
 }
 
 pub fn run_cargo_fallback(subcommand: &str, subcommand_args: &ArgMatches) -> CliResult {
