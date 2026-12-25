@@ -545,8 +545,8 @@ fn make_rustflags_args(args: &str) -> impl Iterator<Item = String> + use<'_> {
 /// Resolve `[package.metadata.capi.library]` with explicit precedence:
 /// `plugin = true` (validated against the *declared* `versioning`) and
 /// `target.os == "android"` both force `versioning = false`; `plugin` also
-/// forces `import_library = false` and disables the header unless
-/// `header.enabled` was explicitly declared.
+/// forces `import_library = false`. Header disabling is handled by
+/// `resolve_header_config` when composing the manifest configuration.
 fn resolve_library_config(
     name: &str,
     default_version: &Version,
@@ -653,6 +653,8 @@ fn resolve_library_config(
     })
 }
 
+/// Resolve header defaults and overrides. Plugin modules disable the header
+/// unless `header.enabled` was explicitly declared.
 fn resolve_header_config(
     name: &str,
     capi: Option<&toml::Value>,
@@ -1303,7 +1305,15 @@ impl DynamicStdlibDecision {
             }
         }
         if self.conflicting_roots {
-            warnings.push("root units have conflicting `-C prefer-dynamic` rustflags; the first root's value is used for deployment".into());
+            let resolution = match self.cli_override {
+                Some(overridden) => {
+                    format!("--prefer-dynamic={overridden} overrides them for deployment")
+                }
+                None => "the first root's value is used for deployment".to_string(),
+            };
+            warnings.push(format!(
+                "root units have conflicting `-C prefer-dynamic` rustflags; {resolution}"
+            ));
         }
         if enabled && self.source.library.is_none() {
             warnings.push(
@@ -2255,6 +2265,11 @@ versioning = true
     #[test]
     fn dynamic_stdlib_decision_reports_conflicting_roots() {
         let flags = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let library_types = LibraryTypes {
+            staticlib: false,
+            cdylib: true,
+            rlib: false,
+        };
         let mut decision = DynamicStdlibDecision::new(None);
 
         assert!(decision.observe(&flags(&["-Cprefer-dynamic=yes"])));
@@ -2262,16 +2277,21 @@ versioning = true
         assert!(decision.conflicting_roots);
         assert!(decision.enabled());
         assert!(decision
-            .warnings(
-                LibraryTypes {
-                    staticlib: false,
-                    cdylib: true,
-                    rlib: false,
-                },
-                false
-            )
+            .warnings(library_types, false)
             .iter()
             .any(|w| w.contains("conflicting")));
+
+        let mut overridden = DynamicStdlibDecision::new(Some(false));
+        assert!(!overridden.observe(&flags(&["-Cprefer-dynamic=yes"])));
+        assert!(!overridden.observe(&flags(&["-Cprefer-dynamic=no"])));
+        assert!(!overridden.enabled());
+        let warnings = overridden.warnings(library_types, false);
+        let conflict = warnings
+            .iter()
+            .find(|warning| warning.contains("conflicting"))
+            .unwrap();
+        assert!(conflict.contains("--prefer-dynamic=false overrides them for deployment"));
+        assert!(!conflict.contains("first root"));
     }
 
     #[test]
