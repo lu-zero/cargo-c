@@ -76,8 +76,9 @@ pub fn version_file_name(name: &str) -> String {
 /// The module specifications of a pkg-config `Requires` value, as
 /// `pkg_check_modules` takes them: commas and whitespace separate modules,
 /// and a comparison operator with its version joins the module before it
-/// (`glib-2.0 >= 2.56` becomes `glib-2.0>=2.56`).
-pub fn module_specs(requires: &str) -> Vec<String> {
+/// (`glib-2.0 >= 2.56` becomes `glib-2.0>=2.56`). Malformed operator
+/// sequences are rejected instead of being silently rewritten.
+pub fn module_specs(requires: &str) -> Result<Vec<String>, String> {
     let is_operator = |c: char| matches!(c, '<' | '>' | '=' | '!');
     let is_separator = |c: char| c == ',' || c.is_whitespace();
     // Words and operators, whatever whitespace surrounds the operators.
@@ -100,19 +101,40 @@ pub fn module_specs(requires: &str) -> Vec<String> {
         }
     }
     let mut specs: Vec<String> = Vec::new();
-    let mut tokens = tokens.into_iter().peekable();
+    let mut tokens = tokens.into_iter();
+    let mut accepts_operator = false;
     while let Some((operator, token)) = tokens.next() {
         if operator {
-            // An operator and its version join the module before them.
-            if let (Some(last), Some((false, version))) = (specs.last_mut(), tokens.next()) {
-                last.push_str(&token);
-                last.push_str(&version);
+            if !matches!(token.as_str(), "=" | "!=" | ">" | "<" | ">=" | "<=") {
+                return Err(format!("unsupported operator {token:?} in {requires:?}"));
+            }
+            if !accepts_operator {
+                return Err(format!("unexpected operator {token:?} in {requires:?}"));
+            }
+            match tokens.next() {
+                Some((false, version)) => {
+                    let last = specs
+                        .last_mut()
+                        .expect("operator acceptance requires a module");
+                    last.push_str(&token);
+                    last.push_str(&version);
+                    accepts_operator = false;
+                }
+                Some((true, next)) => {
+                    return Err(format!(
+                        "operator {token:?} is followed by operator {next:?} in {requires:?}"
+                    ));
+                }
+                None => {
+                    return Err(format!("operator {token:?} has no version in {requires:?}"));
+                }
             }
         } else {
             specs.push(token);
+            accepts_operator = true;
         }
     }
-    specs
+    Ok(specs)
 }
 
 /// Splits pkg-config flags the way pkg-config does, with shell rules:
@@ -876,8 +898,8 @@ mod test {
     fn declared_pkg_config_dependencies_reach_the_targets() {
         let mut c = config("/usr/lib");
         c.name = "foo-1".into();
-        c.requires = module_specs("glib-2.0 >= 2.56, zlib");
-        c.requires_private = module_specs("libffi");
+        c.requires = module_specs("glib-2.0 >= 2.56, zlib").unwrap();
+        c.requires_private = module_specs("libffi").unwrap();
         c.shared = Some(unix_shared());
         c.static_lib = Some(static_lib());
         let rendered = c.render_config();
@@ -960,15 +982,33 @@ mod test {
         // Commas and whitespace separate modules; an operator and its
         // version belong to the module before them.
         assert_eq!(
-            module_specs("dep leaf, glib-2.0 >= 2.56,zlib  libffi<4 c != 1"),
+            module_specs("dep leaf, glib-2.0 >= 2.56,zlib  libffi<4 c != 1").unwrap(),
             ["dep", "leaf", "glib-2.0>=2.56", "zlib", "libffi<4", "c!=1"]
         );
-        assert_eq!(module_specs(" , "), Vec::<String>::new());
+        assert_eq!(module_specs(" , ").unwrap(), Vec::<String>::new());
         // An operator binds whatever whitespace surrounds it.
         for spaced in ["dep >=1.0", "dep>= 1.0", "dep>=1.0", "dep  >=  1.0"] {
-            assert_eq!(module_specs(spaced), ["dep>=1.0"], "{spaced}");
+            assert_eq!(module_specs(spaced).unwrap(), ["dep>=1.0"], "{spaced}");
         }
-        assert_eq!(module_specs("a !=2,b<3 c"), ["a!=2", "b<3", "c"]);
+        assert_eq!(module_specs("dep = 1.0").unwrap(), ["dep=1.0"]);
+        assert_eq!(module_specs("dep <= 1.0").unwrap(), ["dep<=1.0"]);
+        assert_eq!(module_specs("a !=2,b<3 c").unwrap(), ["a!=2", "b<3", "c"]);
+    }
+
+    #[test]
+    fn malformed_requirement_lists_are_rejected() {
+        for requires in [
+            ">= 1.0 foo",
+            "foo >=",
+            "foo >= < 1.0",
+            "foo>=1.0 >=2.0",
+            "foo != 1.0 != 2.0",
+            "foo >> 1.0",
+            "foo >=< 1.0",
+            "foo == 1.0",
+        ] {
+            assert!(module_specs(requires).is_err(), "{requires:?} was accepted");
+        }
     }
 
     #[test]
@@ -976,7 +1016,7 @@ mod test {
         // FindPkgConfig has no `!=`: the module is looked up without the
         // constraint and the excluded version refused afterwards.
         let mut c = config("/usr/lib");
-        c.requires = module_specs("dep != 1.0, zlib");
+        c.requires = module_specs("dep != 1.0, zlib").unwrap();
         c.shared = Some(unix_shared());
         let rendered = c.render_config();
         assert!(rendered.contains(
