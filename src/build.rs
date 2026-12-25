@@ -535,42 +535,129 @@ impl InstallTargetPaths {
     }
 }
 
-fn load_manifest_capi_config(
-    pkg: &Package,
+fn make_rustflags_args(args: &str) -> impl Iterator<Item = String> + use<'_> {
+    args.split(' ')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Resolve `[package.metadata.capi.library]` with explicit precedence:
+/// `plugin = true` (validated against the *declared* `versioning`) and
+/// `target.os == "android"` both force `versioning = false`; `plugin` also
+/// forces `import_library = false` and disables the header unless
+/// `header.enabled` was explicitly declared.
+fn resolve_library_config(
+    name: &str,
+    default_version: &Version,
     rustc_target: &target::Target,
-) -> anyhow::Result<CApiConfig> {
-    let name = &pkg
-        .manifest()
-        .targets()
-        .iter()
-        .find(|t| t.is_lib())
-        .unwrap()
-        .crate_name();
-    let root_path = pkg.root().to_path_buf();
-    let manifest_str = read(&root_path.join("Cargo.toml"))?;
-    let toml = manifest_str.parse::<toml::Table>()?;
+    capi: Option<&toml::Value>,
+) -> anyhow::Result<LibraryCApiConfig> {
+    let library = capi.and_then(|v| v.get("library"));
+    let mut lib_name = String::from(name);
+    let mut version = default_version.clone();
+    let mut install_subdir = None;
+    let mut versioning = true;
+    let mut version_suffix_components = None;
+    let mut import_library = true;
+    let mut rustflags = Vec::new();
+    let mut plugin = false;
 
-    let capi = toml
-        .get("package")
-        .and_then(|v| v.get("metadata"))
-        .and_then(|v| v.get("capi"));
+    if let Some(library) = library {
+        if let Some(override_name) = library.get("name").and_then(|v| v.as_str()) {
+            lib_name = String::from(override_name);
+        }
+        if let Some(override_version) = library.get("version").and_then(|v| v.as_str()) {
+            version = Version::parse(override_version)?;
+        }
+        if let Some(subdir) = library.get("install_subdir").and_then(|v| v.as_str()) {
+            install_subdir = Some(String::from(subdir));
+        }
+        versioning = library
+            .get("versioning")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
 
-    if let Some(min_version) = capi
-        .as_ref()
-        .and_then(|capi| capi.get("min_version"))
-        .and_then(|v| v.as_str())
-    {
-        let min_version = Version::parse(min_version)?;
-        let version = Version::parse(env!("CARGO_PKG_VERSION"))?;
-        if min_version > version {
-            anyhow::bail!(
-                "Minimum required cargo-c version is {} but using cargo-c version {}",
-                min_version,
-                version
-            );
+        if let Some(value) = library.get("version_suffix_components") {
+            let value = value.as_integer().with_context(|| {
+                format!("Value for `version_suffix_components` is not an integer: {value:?}")
+            })?;
+            version_suffix_components = Some(match value {
+                1 => VersionSuffix::Major,
+                2 => VersionSuffix::MajorMinor,
+                3 => VersionSuffix::MajorMinorPatch,
+                _ => anyhow::bail!("Out of range value for version suffix components: {value}"),
+            });
+        }
+
+        import_library = library
+            .get("import_library")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        plugin = library
+            .get("plugin")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if let Some(args) = library.get("rustflags").and_then(|v| v.as_str()) {
+            rustflags.extend(make_rustflags_args(args));
+        }
+
+        if let Some(args) = library.get("target").and_then(|v| v.as_table()) {
+            let args = args
+                .iter()
+                .filter_map(|(p, v)| {
+                    if Platform::from_str(p)
+                        .ok()
+                        .is_some_and(|p| p.matches(name, &rustc_target.cfg))
+                    {
+                        v.get("rustflags").and_then(|v| v.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .flat_map(make_rustflags_args);
+
+            rustflags.extend(args)
         }
     }
 
+    if rustc_target.os == "android" {
+        versioning = false;
+    }
+
+    let versioning_explicitly_true = library
+        .and_then(|l| l.get("versioning"))
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    validate_plugin_mode(
+        plugin,
+        install_subdir.as_deref(),
+        versioning_explicitly_true,
+    )?;
+    if plugin {
+        versioning = false;
+        import_library = false;
+    }
+
+    Ok(LibraryCApiConfig {
+        name: lib_name,
+        version,
+        install_subdir,
+        versioning,
+        version_suffix_components,
+        import_library,
+        rustflags,
+        plugin,
+    })
+}
+
+fn resolve_header_config(
+    name: &str,
+    capi: Option<&toml::Value>,
+    plugin: bool,
+) -> anyhow::Result<HeaderCApiConfig> {
     let header = capi.and_then(|v| v.get("header"));
 
     let subdirectory = header
@@ -591,7 +678,7 @@ fn load_manifest_capi_config(
 
     let header_enabled_explicit = header.as_ref().and_then(|h| h.get("enabled")).is_some();
 
-    let mut header = if let Some(capi) = capi {
+    let mut config = if let Some(capi) = capi {
         HeaderCApiConfig {
             name: header
                 .as_ref()
@@ -626,6 +713,18 @@ fn load_manifest_capi_config(
         }
     };
 
+    if plugin && !header_enabled_explicit {
+        config.enabled = false;
+    }
+
+    Ok(config)
+}
+
+fn resolve_pkg_config_config(
+    name: &str,
+    pkg: &Package,
+    capi: Option<&toml::Value>,
+) -> anyhow::Result<PkgConfigCApiConfig> {
     let pc = capi.and_then(|v| v.get("pkg_config"));
     let mut pc_name = String::from(name);
     let mut pc_filename = String::from(name);
@@ -666,7 +765,7 @@ fn load_manifest_capi_config(
             .unwrap_or_else(|| Ok(0))?
     }
 
-    let pkg_config = PkgConfigCApiConfig {
+    Ok(PkgConfigCApiConfig {
         name: pc_name,
         filename: pc_filename,
         description,
@@ -674,117 +773,36 @@ fn load_manifest_capi_config(
         requires,
         requires_private,
         strip_include_path_components,
-    };
+    })
+}
 
-    let library = capi.and_then(|v| v.get("library"));
-    let mut lib_name = String::from(name);
-    let mut version = pkg.version().clone();
-    let mut install_subdir = None;
-    let mut versioning = true;
-    let mut version_suffix_components = None;
-    let mut import_library = true;
-    let mut rustflags = Vec::new();
-    let mut plugin = false;
-
-    if let Some(library) = library {
-        if let Some(override_name) = library.get("name").and_then(|v| v.as_str()) {
-            lib_name = String::from(override_name);
-        }
-        if let Some(override_version) = library.get("version").and_then(|v| v.as_str()) {
-            version = Version::parse(override_version)?;
-        }
-        if let Some(subdir) = library.get("install_subdir").and_then(|v| v.as_str()) {
-            install_subdir = Some(String::from(subdir));
-        }
-        versioning = library
-            .get("versioning")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-
-        if let Some(value) = library.get("version_suffix_components") {
-            let value = value.as_integer().with_context(|| {
-                format!("Value for `version_suffix_components` is not an integer: {value:?}")
-            })?;
-            version_suffix_components = Some(match value {
-                1 => VersionSuffix::Major,
-                2 => VersionSuffix::MajorMinor,
-                3 => VersionSuffix::MajorMinorPatch,
-                _ => anyhow::bail!("Out of range value for version suffix components: {value}"),
-            });
-        }
-
-        fn make_args(args: &str) -> impl Iterator<Item = String> + use<'_> {
-            args.split(' ')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        }
-
-        import_library = library
-            .get("import_library")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-
-        plugin = library
-            .get("plugin")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        if let Some(args) = library.get("rustflags").and_then(|v| v.as_str()) {
-            rustflags.extend(make_args(args));
-        }
-
-        if let Some(args) = library.get("target").and_then(|v| v.as_table()) {
-            let args = args
-                .iter()
-                .filter_map(|(p, v)| {
-                    if Platform::from_str(p)
-                        .ok()
-                        .is_some_and(|p| p.matches(name, &rustc_target.cfg))
-                    {
-                        v.get("rustflags").and_then(|v| v.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .flat_map(make_args);
-
-            rustflags.extend(args)
+fn custom_install_target_paths(
+    root: &toml::Value,
+    subdirectory: &str,
+    targets: &mut Vec<InstallTarget>,
+) -> anyhow::Result<()> {
+    if let Some(assets) = root.get("asset").and_then(|v| v.as_array()) {
+        for asset in assets {
+            let target_paths = InstallTargetPaths::from_value(asset, subdirectory)?;
+            targets.push(InstallTarget::Asset(target_paths));
         }
     }
 
-    if rustc_target.os == "android" {
-        versioning = false;
-    }
-
-    let versioning_explicitly_true = library
-        .and_then(|l| l.get("versioning"))
-        .and_then(|v| v.as_bool())
-        == Some(true);
-    validate_plugin_mode(
-        plugin,
-        install_subdir.as_deref(),
-        versioning_explicitly_true,
-    )?;
-    if plugin {
-        versioning = false;
-        import_library = false;
-        if !header_enabled_explicit {
-            header.enabled = false;
+    if let Some(generated) = root.get("generated").and_then(|v| v.as_array()) {
+        for gen in generated {
+            let target_paths = InstallTargetPaths::from_value(gen, subdirectory)?;
+            targets.push(InstallTarget::Generated(target_paths));
         }
     }
 
-    let library = LibraryCApiConfig {
-        name: lib_name,
-        version,
-        install_subdir,
-        versioning,
-        version_suffix_components,
-        import_library,
-        rustflags,
-        plugin,
-    };
+    Ok(())
+}
 
+fn resolve_install_config(
+    name: &str,
+    header: &HeaderCApiConfig,
+    capi: Option<&toml::Value>,
+) -> anyhow::Result<InstallCApiConfig> {
     let default_assets_include = InstallTargetPaths {
         from: "assets/capi/include/**/*".to_string(),
         to: header.subdirectory.clone(),
@@ -812,30 +830,7 @@ fn load_manifest_capi_config(
         InstallTarget::Generated(default_generated_include),
     ];
     let mut data_targets = Vec::new();
-
-    let mut data_subdirectory = name.clone();
-
-    fn custom_install_target_paths(
-        root: &toml::Value,
-        subdirectory: &str,
-        targets: &mut Vec<InstallTarget>,
-    ) -> anyhow::Result<()> {
-        if let Some(assets) = root.get("asset").and_then(|v| v.as_array()) {
-            for asset in assets {
-                let target_paths = InstallTargetPaths::from_value(asset, subdirectory)?;
-                targets.push(InstallTarget::Asset(target_paths));
-            }
-        }
-
-        if let Some(generated) = root.get("generated").and_then(|v| v.as_array()) {
-            for gen in generated {
-                let target_paths = InstallTargetPaths::from_value(gen, subdirectory)?;
-                targets.push(InstallTarget::Generated(target_paths));
-            }
-        }
-
-        Ok(())
-    }
+    let mut data_subdirectory = String::from(name);
 
     let install = capi.and_then(|v| v.get("install"));
     if let Some(install) = install {
@@ -865,10 +860,52 @@ fn load_manifest_capi_config(
         InstallTarget::Generated(default_generated_data),
     ]);
 
-    let install = InstallCApiConfig {
+    Ok(InstallCApiConfig {
         include: include_targets,
         data: data_targets,
-    };
+    })
+}
+
+fn load_manifest_capi_config(
+    pkg: &Package,
+    rustc_target: &target::Target,
+) -> anyhow::Result<CApiConfig> {
+    let name = &pkg
+        .manifest()
+        .targets()
+        .iter()
+        .find(|t| t.is_lib())
+        .unwrap()
+        .crate_name();
+    let root_path = pkg.root().to_path_buf();
+    let manifest_str = read(&root_path.join("Cargo.toml"))?;
+    let toml = manifest_str.parse::<toml::Table>()?;
+
+    let capi = toml
+        .get("package")
+        .and_then(|v| v.get("metadata"))
+        .and_then(|v| v.get("capi"));
+
+    if let Some(min_version) = capi
+        .as_ref()
+        .and_then(|capi| capi.get("min_version"))
+        .and_then(|v| v.as_str())
+    {
+        let min_version = Version::parse(min_version)?;
+        let version = Version::parse(env!("CARGO_PKG_VERSION"))?;
+        if min_version > version {
+            anyhow::bail!(
+                "Minimum required cargo-c version is {} but using cargo-c version {}",
+                min_version,
+                version
+            );
+        }
+    }
+
+    let library = resolve_library_config(name, pkg.version(), rustc_target, capi)?;
+    let header = resolve_header_config(name, capi, library.plugin)?;
+    let pkg_config = resolve_pkg_config_config(name, pkg, capi)?;
+    let install = resolve_install_config(name, &header, capi)?;
 
     Ok(CApiConfig {
         header,
@@ -1981,6 +2018,82 @@ mod tests {
         library.plugin = true;
         library.name = "pam_cgroup".into();
         assert_eq!(library.unix_basename(), "pam_cgroup");
+    }
+
+    #[test]
+    fn manifest_plugin_resolution_precedence() {
+        let table = |s: &str| toml::from_str::<toml::Value>(s).unwrap();
+        let target = target::Target {
+            is_target_overridden: false,
+            arch: "x86_64".into(),
+            os: "linux".into(),
+            env: "gnu".into(),
+            cfg: Vec::new(),
+            target: None,
+        };
+        let version = Version::parse("1.2.3").unwrap();
+
+        let capi = table(
+            r#"[library]
+plugin = true
+install_subdir = "security"
+"#,
+        );
+        let library = resolve_library_config("foo", &version, &target, Some(&capi)).unwrap();
+        assert!(library.plugin);
+        assert!(!library.versioning);
+        assert!(!library.import_library);
+        assert_eq!(library.install_subdir.as_deref(), Some("security"));
+        assert!(
+            !resolve_header_config("foo", Some(&capi), library.plugin)
+                .unwrap()
+                .enabled
+        );
+
+        let explicit_header = table(
+            r#"[header]
+enabled = true
+[library]
+plugin = true
+install_subdir = "security"
+"#,
+        );
+        assert!(
+            resolve_header_config("foo", Some(&explicit_header), true)
+                .unwrap()
+                .enabled
+        );
+
+        let bad = table(
+            r#"[library]
+plugin = true
+install_subdir = "security"
+versioning = true
+"#,
+        );
+        assert!(resolve_library_config("foo", &version, &target, Some(&bad)).is_err());
+    }
+
+    #[test]
+    fn manifest_android_disables_versioning() {
+        let target = target::Target {
+            is_target_overridden: false,
+            arch: "aarch64".into(),
+            os: "android".into(),
+            env: String::new(),
+            cfg: Vec::new(),
+            target: None,
+        };
+        let capi = toml::from_str::<toml::Value>("[library]\nversioning = true\n").unwrap();
+        let library = resolve_library_config(
+            "foo",
+            &Version::parse("1.2.3").unwrap(),
+            &target,
+            Some(&capi),
+        )
+        .unwrap();
+        assert!(!library.versioning);
+        assert!(library.import_library);
     }
 
     #[test]
