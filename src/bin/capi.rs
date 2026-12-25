@@ -2,7 +2,7 @@ use cargo_c::build::ctest;
 use cargo_c::cli::*;
 use cargo_c::install::cinstall;
 
-use cargo::util::command_prelude::flag;
+use cargo::util::command_prelude::{flag, ArgMatchesExt};
 use cargo::CliResult;
 
 use clap::*;
@@ -23,6 +23,13 @@ fn main() -> CliResult {
     );
 
     let args = app.clone().get_matches();
+
+    if let Some(("capi", capi_args)) = args.subcommand() {
+        if capi_args.flag("version") {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+    }
 
     let (cmd, subcommand_args, default_profile, build_tests) = match args.subcommand() {
         Some(("capi", args)) => match args.subcommand() {
