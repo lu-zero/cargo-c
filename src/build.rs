@@ -1,9 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cargo::compiler::{unit_graph::UnitDep, unit_graph::UnitGraph, Executor, Unit};
@@ -942,7 +941,9 @@ fn compile_options(
         FilterRule::none(),
     );
 
-    compile_opts.build_config.unit_graph = false;
+    // Preserve non-compiling outcomes so callers can skip post-build steps.
+    compile_opts.build_config.unit_graph = args.flag("unit-graph");
+    compile_opts.build_config.dry_run = args.flag("dry-run");
 
     let rustc = gctx.load_global_rustc(Some(ws))?;
 
@@ -958,9 +959,52 @@ fn compile_options(
 /// Facts gathered while compiling, handed to the post-build phase once.
 #[derive(Debug, Default)]
 struct BuildOutputs {
-    ran: bool,
+    rebuilt: HashSet<PackageId>,
     link_line: HashMap<PackageId, String>,
     out_dirs: HashMap<PackageId, PathBuf>,
+}
+
+/// Resolved post-build inputs for one package.
+#[derive(Debug)]
+struct PackageBuildOutputs {
+    rebuilt: bool,
+    pkg_config_static_libs: String,
+    static_libs: String,
+}
+
+impl BuildOutputs {
+    fn for_package(
+        &self,
+        id: &PackageId,
+        cache_state: &CacheState,
+        library_types: LibraryTypes,
+        rustc_target: &target::Target,
+    ) -> anyhow::Result<PackageBuildOutputs> {
+        let rebuilt = self.rebuilt.contains(id);
+        let (pkg_config_static_libs, static_libs) = if rebuilt {
+            if library_types.only_cdylib() {
+                (String::new(), String::new())
+            } else if let Some(libs) = self.link_line.get(id) {
+                (static_libraries(libs, rustc_target), libs.clone())
+            } else {
+                (String::new(), String::new())
+            }
+        } else {
+            match cache_state {
+                CacheState::Valid { static_libs } => (String::new(), static_libs.clone()),
+                CacheState::Stale => anyhow::bail!(
+                    "cache for package {} is stale but cargo did not rebuild it",
+                    id.name()
+                ),
+            }
+        };
+
+        Ok(PackageBuildOutputs {
+            rebuilt,
+            pkg_config_static_libs,
+            static_libs,
+        })
+    }
 }
 
 /// The compile phase either emitted a graph/dry-run without invoking rustc,
@@ -974,14 +1018,14 @@ enum CompileOutcome {
 
 #[derive(Default)]
 struct Exec {
-    ran: AtomicBool,
+    rebuilt: Mutex<HashSet<PackageId>>,
     link_line: Mutex<HashMap<PackageId, String>>,
 }
 
 impl Exec {
     fn outputs(&self, out_dirs: HashMap<PackageId, PathBuf>) -> BuildOutputs {
         BuildOutputs {
-            ran: self.ran.load(Ordering::Relaxed),
+            rebuilt: self.rebuilt.lock().unwrap().clone(),
             link_line: self.link_line.lock().unwrap().clone(),
             out_dirs,
         }
@@ -996,13 +1040,15 @@ impl Executor for Exec {
         &self,
         cmd: &ProcessBuilder,
         id: PackageId,
-        _target: &Target,
-        _mode: CompileMode,
+        target: &Target,
+        mode: CompileMode,
         on_stdout_line: &mut dyn FnMut(&str) -> CargoResult<()>,
         on_stderr_line: &mut dyn FnMut(&str) -> CargoResult<()>,
         capture_rusage: bool,
     ) -> (ExecStats, CargoResult<()>) {
-        self.ran.store(true, Ordering::Relaxed);
+        if mode == CompileMode::Build && target.is_lib() {
+            self.rebuilt.lock().unwrap().insert(id);
+        }
         let (stats, result) = cmd.exec_with_streaming(
             on_stdout_line,
             &mut |s| {
@@ -1624,6 +1670,10 @@ fn static_libraries(link_line: &str, rustc_target: &target::Target) -> String {
         .join(" ")
 }
 
+/// Build the requested C API packages.
+///
+/// Unit-graph and dry-run outcomes return no packages. Callers must check the
+/// returned compile options before running post-build steps.
 pub fn cbuild(
     ws: &mut Workspace,
     config: &GlobalContext,
@@ -1698,9 +1748,9 @@ pub fn cbuild(
     }
 
     let outputs = match outcome {
-        // No rustc ran, so there are no artifacts or cache entries to process.
+        // No rustc ran, so there are no built packages to hand to install/test.
         CompileOutcome::UnitGraph | CompileOutcome::DryRun => {
-            return Ok((members, compile_opts));
+            return Ok((Vec::new(), compile_opts));
         }
         CompileOutcome::Compiled(outputs) => outputs,
     };
@@ -1717,21 +1767,16 @@ pub fn cbuild(
             .out_dirs
             .get(&cpkg.finger_print.id)
             .map(|p| p.as_path());
-        let (pkg_config_static_libs, static_libs) = if outputs.ran {
-            if library_types.only_cdylib() {
-                (String::new(), String::new())
-            } else if let Some(libs) = outputs.link_line.get(&cpkg.finger_print.id) {
-                (static_libraries(libs, &rustc_target), libs.clone())
-            } else {
-                (String::new(), String::new())
-            }
-        } else {
-            // No new build: recover static_libs from the cache resolved earlier.
-            match cache_state {
-                CacheState::Valid { static_libs } => (String::new(), static_libs.clone()),
-                CacheState::Stale => (String::new(), String::new()),
-            }
-        };
+        let PackageBuildOutputs {
+            rebuilt,
+            pkg_config_static_libs,
+            static_libs,
+        } = outputs.for_package(
+            &cpkg.finger_print.id,
+            cache_state,
+            library_types,
+            &rustc_target,
+        )?;
 
         cpkg.finish_build(static_libs, deployed_stdlib, out_dir)?;
 
@@ -1743,8 +1788,8 @@ pub fn cbuild(
             cpkg.build_targets.extra.include.push((from, to));
         }
 
-        // A new build generates the auxiliary files and updates the cache.
-        if outputs.ran {
+        // A rebuilt package generates the auxiliary files and updates the cache.
+        if rebuilt {
             let name = &cpkg.capi_config.library.name;
             let capi_config = &cpkg.capi_config;
             let build_targets = &cpkg.build_targets;
@@ -1925,6 +1970,82 @@ mod tests {
             rustflags: vec![],
             plugin: false,
         }
+    }
+
+    fn test_package_id(name: &str) -> PackageId {
+        PackageId::new(
+            name.into(),
+            Version::parse("0.1.0").unwrap(),
+            cargo::workspace::SourceId::for_path(&std::env::temp_dir()).unwrap(),
+        )
+    }
+
+    fn test_rustc_target() -> target::Target {
+        target::Target {
+            is_target_overridden: false,
+            arch: "x86_64".into(),
+            os: "linux".into(),
+            env: "gnu".into(),
+            cfg: Vec::new(),
+            target: None,
+        }
+    }
+
+    fn test_library_types() -> LibraryTypes {
+        LibraryTypes {
+            staticlib: true,
+            cdylib: true,
+            rlib: false,
+        }
+    }
+
+    #[test]
+    fn build_outputs_are_resolved_per_package() {
+        let dirty_id = test_package_id("dirty");
+        let fresh_id = test_package_id("fresh");
+        let outputs = BuildOutputs {
+            rebuilt: HashSet::from([dirty_id.clone()]),
+            link_line: HashMap::from([(dirty_id.clone(), " -lc".to_string())]),
+            out_dirs: HashMap::new(),
+        };
+        let rustc_target = test_rustc_target();
+
+        let dirty = outputs
+            .for_package(
+                &dirty_id,
+                &CacheState::Stale,
+                test_library_types(),
+                &rustc_target,
+            )
+            .unwrap();
+        assert!(dirty.rebuilt);
+        assert_eq!(dirty.static_libs, " -lc");
+
+        let fresh = outputs
+            .for_package(
+                &fresh_id,
+                &CacheState::Valid {
+                    static_libs: " -lc -lm".into(),
+                },
+                test_library_types(),
+                &rustc_target,
+            )
+            .unwrap();
+        assert!(!fresh.rebuilt);
+        assert_eq!(fresh.static_libs, " -lc -lm");
+    }
+
+    #[test]
+    fn stale_cache_without_rebuild_is_an_error() {
+        let error = BuildOutputs::default()
+            .for_package(
+                &test_package_id("stale"),
+                &CacheState::Stale,
+                test_library_types(),
+                &test_rustc_target(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("did not rebuild"));
     }
 
     #[test]

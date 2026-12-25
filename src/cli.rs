@@ -336,6 +336,10 @@ pub fn run_build(
         build_tests,
     )?;
 
+    if compile_opts.build_config.unit_graph || compile_opts.build_config.dry_run {
+        return Ok(());
+    }
+
     after_build(&ws, &packages, compile_opts)
 }
 
