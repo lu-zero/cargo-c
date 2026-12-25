@@ -1097,7 +1097,7 @@ fn panic_abort_from_flags(flags: &[String]) -> bool {
 /// `/usr/lib` install_name) against a non-eligible one (rustc's `@rpath`
 /// libstd). Opt out when std is linked dynamically.
 fn needs_dyld_shared_cache_opt_out(os: &str, prefer_dynamic: bool) -> bool {
-    prefer_dynamic && matches!(os, "macos" | "ios" | "tvos" | "visionos")
+    prefer_dynamic && target::TargetFamily::from_os(os) == Some(target::TargetFamily::Apple)
 }
 
 #[derive(Debug, Default, Clone)]
