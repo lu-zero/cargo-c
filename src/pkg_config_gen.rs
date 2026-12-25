@@ -71,6 +71,8 @@ pub struct PkgConfig {
     requires: Vec<String>,
     requires_private: Vec<String>,
 
+    /// `-L` search paths, always rendered before `libs`.
+    search_paths: Vec<String>,
     libs: Vec<String>,
     libs_private: Vec<String>,
 
@@ -110,10 +112,8 @@ impl PkgConfig {
             libdir.push(subdir);
         }
 
-        let libs = vec![
-            format!("-L{}", canonicalize(libdir.display().to_string())),
-            format!("-l{}", capi_config.library.name),
-        ];
+        let search_paths = vec![format!("-L{}", canonicalize(libdir.display().to_string()))];
+        let libs = vec![format!("-l{}", capi_config.library.name)];
 
         let cflags = if capi_config.header.enabled {
             let includedir = Path::new("${includedir}").join(&capi_config.header.subdirectory);
@@ -137,6 +137,7 @@ impl PkgConfig {
             includedir: "${prefix}/include".into(),
             libdir: "${exec_prefix}/lib".into(),
 
+            search_paths,
             libs,
             libs_private: Vec::new(),
 
@@ -181,8 +182,7 @@ impl PkgConfig {
         uninstalled.prefix = output.to_path_buf();
         uninstalled.includedir = "${prefix}/include".into();
         uninstalled.libdir = "${prefix}".into();
-        // First libs item is the search path
-        uninstalled.libs[0] = "-L${prefix}".into();
+        uninstalled.search_paths = vec!["-L${prefix}".into()];
 
         uninstalled
     }
@@ -212,9 +212,8 @@ impl PkgConfig {
     /// linked Rust stdlib are installed directly in `$PREFIX/lib`.
     pub fn add_plain_libdir(&mut self) -> &mut Self {
         let libdir = format!("-L{}", canonicalize("${libdir}"));
-        if !self.libs.contains(&libdir) {
-            // Keep search paths ahead of the libraries they apply to.
-            self.libs.insert(1, libdir);
+        if !self.search_paths.contains(&libdir) {
+            self.search_paths.push(libdir);
         }
         self
     }
@@ -261,7 +260,14 @@ impl PkgConfig {
         writeln!(w, "Name: {}", self.name)?;
         writeln!(w, "Description: {}", self.description.replace('\n', " "))?; // avoid endlines
         writeln!(w, "Version: {}", self.version)?;
-        writeln!(w, "Libs: {}", self.libs.join(" "))?;
+        let libs = self
+            .search_paths
+            .iter()
+            .chain(&self.libs)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        writeln!(w, "Libs: {libs}")?;
         writeln!(w, "Cflags: {}", self.cflags.join(" "))?;
 
         if !self.libs_private.is_empty() {
@@ -286,40 +292,44 @@ mod test {
     use super::*;
     use semver::Version;
 
+    fn sample_capi_config(install_subdir: Option<&str>) -> CApiConfig {
+        CApiConfig {
+            header: crate::build::HeaderCApiConfig {
+                name: "foo".into(),
+                subdirectory: "".into(),
+                generation: true,
+                enabled: true,
+                emit_version_constants: true,
+            },
+            pkg_config: crate::build::PkgConfigCApiConfig {
+                name: "foo".into(),
+                filename: "foo".into(),
+                description: "".into(),
+                version: "0.1".into(),
+                requires: None,
+                requires_private: None,
+                strip_include_path_components: 0,
+            },
+            library: crate::build::LibraryCApiConfig {
+                name: "foo".into(),
+                version: Version::parse("0.1.0").unwrap(),
+                install_subdir: install_subdir.map(str::to_owned),
+                versioning: true,
+                version_suffix_components: None,
+                import_library: true,
+                rustflags: Vec::default(),
+                plugin: false,
+            },
+            install: Default::default(),
+        }
+    }
+
     #[test]
     fn simple() {
-        let mut pkg = PkgConfig::new(
-            "foo",
-            &CApiConfig {
-                header: crate::build::HeaderCApiConfig {
-                    name: "foo".into(),
-                    subdirectory: "".into(),
-                    generation: true,
-                    enabled: true,
-                    emit_version_constants: true,
-                },
-                pkg_config: crate::build::PkgConfigCApiConfig {
-                    name: "foo".into(),
-                    filename: "foo".into(),
-                    description: "".into(),
-                    version: "0.1".into(),
-                    requires: Some("somelib, someotherlib".into()),
-                    requires_private: Some("someprivatelib >= 1.0".into()),
-                    strip_include_path_components: 0,
-                },
-                library: crate::build::LibraryCApiConfig {
-                    name: "foo".into(),
-                    version: Version::parse("0.1.0").unwrap(),
-                    install_subdir: None,
-                    versioning: true,
-                    version_suffix_components: None,
-                    import_library: true,
-                    rustflags: Vec::default(),
-                    plugin: false,
-                },
-                install: Default::default(),
-            },
-        );
+        let mut config = sample_capi_config(None);
+        config.pkg_config.requires = Some("somelib, someotherlib".into());
+        config.pkg_config.requires_private = Some("someprivatelib >= 1.0".into());
+        let mut pkg = PkgConfig::new("foo", &config);
         pkg.add_lib("-lbar").add_cflag("-DFOO");
 
         let expected = concat!(
@@ -342,38 +352,7 @@ mod test {
 
     #[test]
     fn stdlib_search_path_with_install_subdir() {
-        let mut pkg = PkgConfig::new(
-            "foo",
-            &CApiConfig {
-                header: crate::build::HeaderCApiConfig {
-                    name: "foo".into(),
-                    subdirectory: "".into(),
-                    generation: true,
-                    enabled: true,
-                    emit_version_constants: true,
-                },
-                pkg_config: crate::build::PkgConfigCApiConfig {
-                    name: "foo".into(),
-                    filename: "foo".into(),
-                    description: "".into(),
-                    version: "0.1".into(),
-                    requires: None,
-                    requires_private: None,
-                    strip_include_path_components: 0,
-                },
-                library: crate::build::LibraryCApiConfig {
-                    name: "foo".into(),
-                    version: Version::parse("0.1.0").unwrap(),
-                    install_subdir: Some("plugindir".into()),
-                    versioning: true,
-                    version_suffix_components: None,
-                    import_library: true,
-                    rustflags: Vec::default(),
-                    plugin: false,
-                },
-                install: Default::default(),
-            },
-        );
+        let mut pkg = PkgConfig::new("foo", &sample_capi_config(Some("plugindir")));
 
         pkg.add_plain_libdir()
             .add_lib("-l:libstd-deadbeef.so")
@@ -386,6 +365,31 @@ mod test {
             "unexpected .pc contents:\n{rendered}"
         );
         assert_eq!(rendered.matches("-L${libdir} ").count(), 1);
+    }
+
+    #[test]
+    fn set_libs_and_uninstalled_preserve_search_paths() {
+        let mut pkg = PkgConfig::new("foo", &sample_capi_config(Some("plugindir")));
+        pkg.set_libs("-lbar");
+
+        let uninstalled = pkg.uninstalled(Path::new("/build"));
+        assert_eq!(
+            uninstalled
+                .render()
+                .matches("Libs: -L${prefix} -lbar\n")
+                .count(),
+            1
+        );
+
+        let mut with_plain = uninstalled;
+        with_plain.add_plain_libdir();
+        assert_eq!(
+            with_plain
+                .render()
+                .matches("Libs: -L${prefix} -L${libdir} -lbar\n")
+                .count(),
+            1
+        );
     }
 
     mod test_canonicalize {
