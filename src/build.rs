@@ -133,18 +133,27 @@ fn cmake_config(
             LibType::So | LibType::Dylib => {
                 let names = UnixLibNames::new(lib_type, &capi_config.library)?;
                 let linked = names.linked_file(versioning);
+                let no_soname = matches!(rustc_target.os.as_str(), "none" | "emscripten");
                 let soname = if is_dylib {
                     // The install name the linker records is a path in libdir.
-                    library_dir
-                        .join(linked)
-                        .to_string_lossy()
-                        .replace('\\', "/")
+                    Some(
+                        library_dir
+                            .join(linked)
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    )
+                } else if no_soname {
+                    None
+                } else if rustc_target.os == "android" {
+                    Some(names.linked_file(false).to_string())
                 } else {
-                    linked.to_string()
+                    Some(linked.to_string())
                 };
                 Some(SharedLibrary::Unix {
-                    file: names.installed_file(versioning).to_string(),
-                    soname: Some(soname),
+                    // Without a SONAME, use the canonical installed name rather
+                    // than making CMake derive one from a versioned filename.
+                    file: names.installed_file(versioning && !no_soname).to_string(),
+                    soname,
                 })
             }
             LibType::Windows => {
@@ -216,14 +225,16 @@ fn cmake_config(
         },
         requires: crate::cmake_config_gen::module_specs(
             capi_config.pkg_config.requires.as_deref().unwrap_or(""),
-        ),
+        )
+        .map_err(|error| anyhow::anyhow!("pkg_config.requires: {error}"))?,
         requires_private: crate::cmake_config_gen::module_specs(
             capi_config
                 .pkg_config
                 .requires_private
                 .as_deref()
                 .unwrap_or(""),
-        ),
+        )
+        .map_err(|error| anyhow::anyhow!("pkg_config.requires_private: {error}"))?,
         shared,
         static_lib,
         pointer_width,
@@ -2211,6 +2222,91 @@ mod tests {
             staticlib: true,
             cdylib: true,
             rlib: false,
+        }
+    }
+
+    #[test]
+    fn cmake_config_soname_matches_target_linker() {
+        let paths = InstallPaths {
+            subdir_name: "example".into(),
+            destdir: None,
+            prefix: "/usr".into(),
+            libdir: "/usr/lib".into(),
+            includedir: "/usr/include".into(),
+            datadir: "/usr/share".into(),
+            bindir: "/usr/bin".into(),
+            pkgconfigdir: "/usr/lib/pkgconfig".into(),
+        };
+
+        for (os, expected_file, expected_soname) in [
+            ("android", "libexample.so.1.2.3", Some("libexample.so")),
+            ("linux", "libexample.so.1.2.3", Some("libexample.so.1")),
+            ("none", "libexample.so", None),
+            ("emscripten", "libexample.so", None),
+        ] {
+            let mut rustc_target = test_rustc_target();
+            rustc_target.os = os.into();
+            let capi_config = CApiConfig {
+                header: HeaderCApiConfig {
+                    name: "example".into(),
+                    subdirectory: "example".into(),
+                    generation: true,
+                    enabled: true,
+                    emit_version_constants: true,
+                },
+                pkg_config: PkgConfigCApiConfig {
+                    name: "example".into(),
+                    filename: "example".into(),
+                    description: String::new(),
+                    version: "1.2.3".into(),
+                    requires: None,
+                    requires_private: None,
+                    cflags: None,
+                    strip_include_path_components: 0,
+                },
+                library: make_test_library_config("1.2.3"),
+                install: InstallCApiConfig::default(),
+                cmake: Some(CMakeCApiConfig {
+                    name: "example".into(),
+                    namespace: "Example".into(),
+                    target: "example".into(),
+                }),
+            };
+            let build_targets = BuildTargets::new(
+                "example",
+                &rustc_target,
+                Path::new("/out"),
+                LibraryTypes {
+                    staticlib: false,
+                    cdylib: true,
+                    rlib: false,
+                },
+                &capi_config,
+                false,
+            )
+            .unwrap();
+            let config = cmake_config(
+                capi_config.cmake.as_ref().unwrap(),
+                &capi_config,
+                &build_targets,
+                &paths,
+                "",
+                None,
+                &rustc_target,
+            )
+            .unwrap();
+
+            match config.shared {
+                Some(crate::cmake_config_gen::SharedLibrary::Unix { file, soname }) => {
+                    assert_eq!(file, expected_file, "unexpected location for {os}");
+                    assert_eq!(
+                        soname.as_deref(),
+                        expected_soname,
+                        "unexpected SONAME for {os}"
+                    );
+                }
+                _ => panic!("expected a Unix shared library for {os}"),
+            }
         }
     }
 

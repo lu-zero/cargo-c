@@ -83,12 +83,16 @@ deployed with `-C prefer-dynamic` as a link dependency. The modules of
 `pkg_config.requires` are found through CMake's `FindPkgConfig`: the shared
 target links them and takes the compile requirements of `requires_private`,
 the static target links every declared module with its `--static` metadata
-(`requires_private` included). A missing module fails a
-`REQUIRED` lookup and makes an optional one report the package not found. Paths are relative to the installed
-configuration file when they lie under the prefix, so the installed tree can be
-moved. The version file accepts a request for the same major version (the same
-minor version below 1.0) that is not newer than the installed one, and refuses a
-consumer with a different pointer width.
+(`requires_private` included). A missing module fails a `REQUIRED` lookup and
+makes an optional one report the package not found. Paths are relative to the
+installed configuration file when they lie under the prefix. This permits
+relocation where the platform's linker metadata also permits it; Mach-O dylibs
+retain absolute install names, so moving them also requires updating those
+names. Generated configs use `SHELL:` compile-option groups and require CMake
+3.15 or newer. On Windows, a shared target is generated only when an import
+library is available. The version file accepts a request for the same major
+version (the same minor version below 1.0) that is not newer than the installed
+one, and refuses a consumer with a different pointer width.
 
 ## Library generation
 
