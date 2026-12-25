@@ -179,7 +179,7 @@ fn base_cli() -> Command {
         )
         .arg_profile("Build artifacts with the specified profile")
         .arg_features()
-        .arg_target_triple("Build for the target triple")
+        .arg_target_tuple("Build for the target triple")
         .arg_target_dir()
         .arg_message_format();
 

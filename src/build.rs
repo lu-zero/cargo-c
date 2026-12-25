@@ -913,7 +913,7 @@ struct Exec {
 }
 
 use cargo::CargoResult;
-use cargo_util::ProcessBuilder;
+use cargo_util::{ExecStats, ProcessBuilder};
 
 impl Executor for Exec {
     fn exec(
@@ -924,9 +924,10 @@ impl Executor for Exec {
         _mode: CompileMode,
         on_stdout_line: &mut dyn FnMut(&str) -> CargoResult<()>,
         on_stderr_line: &mut dyn FnMut(&str) -> CargoResult<()>,
-    ) -> CargoResult<()> {
+        capture_rusage: bool,
+    ) -> (ExecStats, CargoResult<()>) {
         self.ran.store(true, Ordering::Relaxed);
-        cmd.exec_with_streaming(
+        let (stats, result) = cmd.exec_with_streaming(
             on_stdout_line,
             &mut |s| {
                 #[derive(serde::Deserialize, Debug)]
@@ -954,8 +955,9 @@ impl Executor for Exec {
                 }
             },
             false,
-        )
-        .map(drop)
+            capture_rusage,
+        );
+        (stats, result.map(drop))
     }
 }
 
