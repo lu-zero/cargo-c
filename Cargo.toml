@@ -48,6 +48,10 @@ cargo-platform = "0.3.1"
 clap_complete = "4.5.65"
 camino = "1.2.2"
 
+# Temporary Cygwin CI backport; remove after a fixed libc 0.2 release (#573).
+[patch.crates-io]
+libc = { git = "https://github.com/lu-zero/libc", rev = "3eca47804c052b01774e13f9077942697888bece" }
+
 [features]
 default = []
 vendored-openssl = ["cargo/vendored-openssl"]
