@@ -545,7 +545,7 @@ fn make_rustflags_args(args: &str) -> impl Iterator<Item = String> + use<'_> {
 /// `plugin = true` (validated against the *declared* `versioning`) and
 /// `target.os == "android"` both force `versioning = false`; `plugin` also
 /// forces `import_library = false`. Header disabling is handled by
-/// `resolve_header_config` when composing the manifest configuration.
+/// `apply_plugin_header_policy` when composing the manifest configuration.
 fn resolve_library_config(
     name: &str,
     default_version: &Version,
@@ -652,13 +652,8 @@ fn resolve_library_config(
     })
 }
 
-/// Resolve header defaults and overrides. Plugin modules disable the header
-/// unless `header.enabled` was explicitly declared.
-fn resolve_header_config(
-    name: &str,
-    capi: Option<&toml::Value>,
-    plugin: bool,
-) -> anyhow::Result<HeaderCApiConfig> {
+/// Parse header defaults and overrides without applying plugin policy.
+fn parse_header_config(name: &str, capi: Option<&toml::Value>) -> anyhow::Result<HeaderCApiConfig> {
     let header = capi.and_then(|v| v.get("header"));
 
     let subdirectory = header
@@ -677,9 +672,7 @@ fn resolve_header_config(
         })
         .unwrap_or_else(|| Ok(String::from(name)))?;
 
-    let header_enabled_explicit = header.as_ref().and_then(|h| h.get("enabled")).is_some();
-
-    let mut config = if let Some(capi) = capi {
+    let config = if let Some(capi) = capi {
         HeaderCApiConfig {
             name: header
                 .as_ref()
@@ -714,11 +707,22 @@ fn resolve_header_config(
         }
     };
 
+    Ok(config)
+}
+
+/// Apply plugin module policy to an already parsed header configuration.
+fn apply_plugin_header_policy(
+    config: &mut HeaderCApiConfig,
+    capi: Option<&toml::Value>,
+    plugin: bool,
+) {
+    let header_enabled_explicit = capi
+        .and_then(|v| v.get("header"))
+        .and_then(|h| h.get("enabled"))
+        .is_some();
     if plugin && !header_enabled_explicit {
         config.enabled = false;
     }
-
-    Ok(config)
 }
 
 fn resolve_pkg_config_config(
@@ -903,9 +907,11 @@ fn load_manifest_capi_config(
         }
     }
 
-    let library = resolve_library_config(name, pkg.version(), rustc_target, capi)?;
-    let header = resolve_header_config(name, capi, library.plugin)?;
+    // Keep the historical error precedence: header, pkg-config, library, then install.
+    let mut header = parse_header_config(name, capi)?;
     let pkg_config = resolve_pkg_config_config(name, pkg, capi)?;
+    let library = resolve_library_config(name, pkg.version(), rustc_target, capi)?;
+    apply_plugin_header_policy(&mut header, capi, library.plugin);
     let install = resolve_install_config(name, &header, capi)?;
 
     Ok(CApiConfig {
@@ -2163,6 +2169,11 @@ mod tests {
             target: None,
         };
         let version = Version::parse("1.2.3").unwrap();
+        let resolve_header = |capi: &toml::Value, plugin: bool| {
+            let mut header = parse_header_config("foo", Some(capi)).unwrap();
+            apply_plugin_header_policy(&mut header, Some(capi), plugin);
+            header
+        };
 
         let capi = table(
             r#"[library]
@@ -2175,11 +2186,7 @@ install_subdir = "security"
         assert!(!library.versioning);
         assert!(!library.import_library);
         assert_eq!(library.install_subdir.as_deref(), Some("security"));
-        assert!(
-            !resolve_header_config("foo", Some(&capi), library.plugin)
-                .unwrap()
-                .enabled
-        );
+        assert!(!resolve_header(&capi, library.plugin).enabled);
 
         let explicit_header = table(
             r#"[header]
@@ -2189,11 +2196,7 @@ plugin = true
 install_subdir = "security"
 "#,
         );
-        assert!(
-            resolve_header_config("foo", Some(&explicit_header), true)
-                .unwrap()
-                .enabled
-        );
+        assert!(resolve_header(&explicit_header, true).enabled);
 
         let bad = table(
             r#"[library]
@@ -2203,6 +2206,46 @@ versioning = true
 "#,
         );
         assert!(resolve_library_config("foo", &version, &target, Some(&bad)).is_err());
+    }
+
+    #[test]
+    fn manifest_header_errors_precede_plugin_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "cargo-c-manifest-precedence-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let manifest_path = dir.join("Cargo.toml");
+        std::fs::write(
+            &manifest_path,
+            r#"[package]
+name = "precedence"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[package.metadata.capi.header]
+enabled = "invalid"
+
+[package.metadata.capi.library]
+plugin = true
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+
+        let gctx = GlobalContext::default().unwrap();
+        let source_id = cargo::workspace::SourceId::for_path(&dir).unwrap();
+        let package = cargo::ops::read_package(&manifest_path, source_id, &gctx).unwrap();
+        let result = load_manifest_capi_config(&package, &test_rustc_target());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("expected a boolean"), "{error}");
+        assert!(!error.contains("install_subdir"), "{error}");
     }
 
     #[test]
