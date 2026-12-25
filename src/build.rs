@@ -1287,54 +1287,62 @@ fn dynamic_stdlib_link_flag(path: &Path) -> String {
 
 /// Explicit resolution of the dynamic-stdlib decision.
 ///
-/// Precedence: `--prefer-dynamic` CLI override, then the effective rustflags
-/// of the root units. Every root unit is observed so conflicting flags cannot
-/// silently vanish behind a first-root-wins rule.
+/// Precedence: `--prefer-dynamic` CLI override, then each root's effective
+/// rustflags. Deployment decisions are recorded per package so root order
+/// cannot choose another package's standard library.
 #[derive(Debug)]
 struct DynamicStdlibDecision {
     cli_override: Option<bool>,
-    /// The value found in the effective rustflags, before any CLI override.
-    detected: Option<bool>,
+    /// First detected value, used only for override diagnostics.
+    first_detected: Option<bool>,
     /// Root units disagree about `-C prefer-dynamic`.
     conflicting_roots: bool,
     /// `-C panic=abort` is in effect: incompatible with a dynamic stdlib.
     panic_abort: bool,
     /// The std dylib artifacts found in the toolchain sysroot.
     source: StdlibArtifacts,
+    enabled_by_package: HashMap<PackageId, bool>,
 }
 
 impl DynamicStdlibDecision {
     fn new(cli_override: Option<bool>) -> Self {
         Self {
             cli_override,
-            detected: None,
+            first_detected: None,
             conflicting_roots: false,
             panic_abort: false,
             source: StdlibArtifacts::default(),
+            enabled_by_package: HashMap::new(),
         }
     }
 
-    /// Observe one root's effective rustflags; returns whether `prefer-dynamic`
-    /// applies to that root.
-    fn observe(&mut self, flags: &[String]) -> bool {
+    /// Observe one package root's effective rustflags and record its decision.
+    fn observe(&mut self, id: PackageId, flags: &[String]) -> bool {
         let detected = prefer_dynamic_from_flags(flags);
-        match (self.detected, detected) {
+        match (self.first_detected, detected) {
             (Some(first), Some(value)) if first != value => self.conflicting_roots = true,
-            (None, Some(value)) => self.detected = Some(value),
+            (None, Some(value)) => self.first_detected = Some(value),
             _ => {}
         }
         self.panic_abort |= panic_abort_from_flags(flags);
-        self.cli_override.or(detected).unwrap_or(false)
+        let enabled = self.cli_override.or(detected).unwrap_or(false);
+        self.enabled_by_package.insert(id, enabled);
+        enabled
     }
 
-    fn enabled(&self) -> bool {
-        self.cli_override.or(self.detected).unwrap_or(false)
+    fn enabled_for(&self, id: &PackageId) -> bool {
+        self.enabled_by_package.get(id).copied().unwrap_or(false)
+    }
+
+    /// Whether any package needs dynamic-stdlib warnings or artifacts.
+    fn any_enabled(&self) -> bool {
+        self.enabled_by_package.values().any(|enabled| *enabled)
     }
 
     /// Warnings emitted for the resolved decision, in a stable order.
     fn warnings(&self, library_types: LibraryTypes, crt_static: bool) -> Vec<String> {
         let mut warnings = Vec::new();
-        let enabled = self.enabled();
+        let enabled = self.any_enabled();
 
         if enabled && library_types.only_staticlib() {
             warnings.push("`prefer-dynamic` has no effect on a staticlib: the Rust standard library is always linked statically".into());
@@ -1349,7 +1357,7 @@ impl DynamicStdlibDecision {
                     .into(),
             );
         }
-        if let (Some(overridden), Some(detected)) = (self.cli_override, self.detected) {
+        if let (Some(overridden), Some(detected)) = (self.cli_override, self.first_detected) {
             if overridden != detected {
                 warnings.push(format!(
                     "--prefer-dynamic={overridden} overrides the value `{detected}` from the effective rustflags"
@@ -1361,7 +1369,7 @@ impl DynamicStdlibDecision {
                 Some(overridden) => {
                     format!("--prefer-dynamic={overridden} overrides them for deployment")
                 }
-                None => "the first root's value is used for deployment".to_string(),
+                None => "each package uses its own effective rustflags".to_string(),
             };
             warnings.push(format!(
                 "root units have conflicting `-C prefer-dynamic` rustflags; {resolution}"
@@ -1412,9 +1420,9 @@ fn compile_with_exec(
             .unwrap_or_default();
         // cargo-c's own rustflags are injected after cargo's flags and win.
         effective_flags.extend(pkg_rustflags.iter().cloned());
-        let enabled_for_unit = dynamic.observe(&effective_flags);
+        let enabled_for_unit = dynamic.observe(pkg.package_id(), &effective_flags);
 
-        if dynamic.enabled() && dynamic.source.library.is_none() && dynamic.source.dll.is_none() {
+        if enabled_for_unit && dynamic.source.library.is_none() && dynamic.source.dll.is_none() {
             if let Some(info) = target_info {
                 dynamic.source = dynamic_stdlib_in(&info.sysroot_target_libdir);
             }
@@ -1762,11 +1770,6 @@ pub fn cbuild(
     };
 
     let empty_stdlib = StdlibArtifacts::default();
-    let deployed_stdlib = if dynamic.enabled() && library_types.cdylib {
-        &dynamic.source
-    } else {
-        &empty_stdlib
-    };
 
     for (cpkg, cache_state) in members.iter_mut().zip(&cache_states) {
         let out_dir = outputs
@@ -1784,6 +1787,12 @@ pub fn cbuild(
             &rustc_target,
         )?;
 
+        let deployed_stdlib = if dynamic.enabled_for(&cpkg.finger_print.id) && library_types.cdylib
+        {
+            &dynamic.source
+        } else {
+            &empty_stdlib
+        };
         cpkg.finish_build(static_libs, deployed_stdlib, out_dir)?;
 
         if cpkg.capi_config.header.generation {
@@ -2409,10 +2418,15 @@ plugin = true
     fn dynamic_stdlib_decision_cli_override_and_warnings() {
         let flags = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let mut decision = DynamicStdlibDecision::new(Some(false));
+        let id = test_package_id("root");
 
-        assert!(!decision.observe(&flags(&["-Cprefer-dynamic=yes", "-Cpanic=abort"])));
-        assert_eq!(decision.detected, Some(true));
-        assert!(!decision.enabled());
+        assert!(!decision.observe(
+            id.clone(),
+            &flags(&["-Cprefer-dynamic=yes", "-Cpanic=abort"])
+        ));
+        assert_eq!(decision.first_detected, Some(true));
+        assert!(!decision.enabled_for(&id));
+        assert!(!decision.any_enabled());
 
         let warnings = decision.warnings(
             LibraryTypes {
@@ -2434,21 +2448,30 @@ plugin = true
             cdylib: true,
             rlib: false,
         };
+        let first_id = test_package_id("first");
+        let second_id = test_package_id("second");
         let mut decision = DynamicStdlibDecision::new(None);
 
-        assert!(decision.observe(&flags(&["-Cprefer-dynamic=yes"])));
-        assert!(!decision.observe(&flags(&["-Cprefer-dynamic=no"])));
+        assert!(decision.observe(first_id.clone(), &flags(&["-Cprefer-dynamic=yes"])));
+        assert!(!decision.observe(second_id.clone(), &flags(&["-Cprefer-dynamic=no"])));
         assert!(decision.conflicting_roots);
-        assert!(decision.enabled());
-        assert!(decision
-            .warnings(library_types, false)
+        assert!(decision.enabled_for(&first_id));
+        assert!(!decision.enabled_for(&second_id));
+        assert!(decision.any_enabled());
+        let warnings = decision.warnings(library_types, false);
+        let conflict = warnings
             .iter()
-            .any(|w| w.contains("conflicting")));
+            .find(|warning| warning.contains("conflicting"))
+            .unwrap();
+        assert!(conflict.contains("each package uses its own effective rustflags"));
+        assert!(!conflict.contains("first root"));
 
         let mut overridden = DynamicStdlibDecision::new(Some(false));
-        assert!(!overridden.observe(&flags(&["-Cprefer-dynamic=yes"])));
-        assert!(!overridden.observe(&flags(&["-Cprefer-dynamic=no"])));
-        assert!(!overridden.enabled());
+        assert!(!overridden.observe(first_id.clone(), &flags(&["-Cprefer-dynamic=yes"])));
+        assert!(!overridden.observe(second_id.clone(), &flags(&["-Cprefer-dynamic=no"])));
+        assert!(!overridden.enabled_for(&first_id));
+        assert!(!overridden.enabled_for(&second_id));
+        assert!(!overridden.any_enabled());
         let warnings = overridden.warnings(library_types, false);
         let conflict = warnings
             .iter()
@@ -2463,7 +2486,10 @@ plugin = true
         let flags = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let mut decision = DynamicStdlibDecision::new(None);
 
-        assert!(decision.observe(&flags(&["-C", "prefer-dynamic", "-Cpanic=abort"])));
+        assert!(decision.observe(
+            test_package_id("root"),
+            &flags(&["-C", "prefer-dynamic", "-Cpanic=abort"])
+        ));
         let warnings = decision.warnings(
             LibraryTypes {
                 staticlib: true,
