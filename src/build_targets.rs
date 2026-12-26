@@ -99,12 +99,12 @@ impl BuildTargets {
         })
     }
 
-    fn lib_type(&self) -> LibType {
+    fn lib_type(&self) -> Option<LibType> {
         LibType::from_build_targets(self)
     }
 
     pub fn debug_info_file_name(&self, bindir: &Path, libdir: &Path) -> Option<PathBuf> {
-        match self.lib_type() {
+        match self.lib_type()? {
             // FIXME: Requires setting split-debuginfo to packed and
             // specifying the corresponding file name convention
             // in BuildTargets::new.
@@ -116,7 +116,7 @@ impl BuildTargets {
     }
 
     pub fn static_output_file_name(&self) -> Option<OsString> {
-        match self.lib_type() {
+        match self.lib_type()? {
             LibType::Windows => {
                 if self.static_lib.is_some() && self.use_meson_naming_convention {
                     Some(format!("lib{}.a", self.name).into())
@@ -129,7 +129,7 @@ impl BuildTargets {
     }
 
     pub fn shared_output_file_name(&self) -> Option<OsString> {
-        match self.lib_type() {
+        match self.lib_type()? {
             LibType::Windows => {
                 if self.target.os == "cygwin" {
                     Some(format!("cyg{}.dll", self.name).into())
