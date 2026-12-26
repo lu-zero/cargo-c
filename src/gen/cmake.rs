@@ -781,10 +781,10 @@ endif()
             comment_text(&self.name),
             comment_text(&self.version)
         );
-        out.push_str(&self.prefix_line());
-        out.push('\n');
         let plan = LookupPlan::new(self);
         self.requires_lines(&mut out, &plan);
+        out.push_str(&self.prefix_line());
+        out.push('\n');
 
         let target = self.target_name();
         match (&self.shared, &self.static_lib) {
@@ -1306,6 +1306,13 @@ mod test {
         c.shared = Some(unix_shared());
         c.static_lib = Some(static_lib());
         let rendered = c.render_config();
+        // find_dependency can return() from this file. Initialize the prefix
+        // only after those early-return paths so a failed lookup cannot leak it.
+        let dependency = rendered.find("find_dependency(PkgConfig)").unwrap();
+        let prefix = rendered
+            .find("get_filename_component(_cargo_c_import_prefix")
+            .unwrap();
+        assert!(dependency < prefix);
         // The enclosing find_package's REQUIRED and QUIET decide how a
         // missing module is reported; an optional lookup ends not found.
         assert!(rendered.contains(
