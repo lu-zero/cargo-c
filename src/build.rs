@@ -300,6 +300,12 @@ impl FingerPrint {
             auxiliary_outputs
                 .push(root_output.join(crate::gen::cmake::version_file_name(&cmake.name)));
         }
+        // BuildTargets declares these on Windows even when generation and
+        // installation are disabled. Hash them only when they must exist.
+        if build_targets.shared_lib.is_some() && capi_config.library.import_library {
+            auxiliary_outputs.extend(build_targets.def.iter().cloned());
+            auxiliary_outputs.extend(build_targets.impl_lib.iter().cloned());
+        }
 
         Self {
             id: id.to_owned(),
@@ -2492,6 +2498,194 @@ mod tests {
         assert!(matches!(fp.state(), CacheState::Stale));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn fingerprint_config(import_library: bool) -> CApiConfig {
+        CApiConfig {
+            header: HeaderCApiConfig {
+                name: "foo".into(),
+                subdirectory: "foo".into(),
+                generation: true,
+                enabled: true,
+                emit_version_constants: true,
+            },
+            pkg_config: PkgConfigCApiConfig {
+                name: "foo".into(),
+                filename: "foo".into(),
+                description: String::new(),
+                version: "0.1.0".into(),
+                requires: None,
+                requires_private: None,
+                cflags: None,
+                strip_include_path_components: 0,
+            },
+            library: LibraryCApiConfig {
+                name: "foo".into(),
+                import_library,
+                ..make_test_library_config("0.1.0")
+            },
+            install: InstallCApiConfig::default(),
+            cmake: None,
+        }
+    }
+
+    fn windows_fingerprint(
+        dir: &Path,
+        triple: &str,
+        library_types: LibraryTypes,
+        import_library: bool,
+    ) -> FingerPrint {
+        let rustc_target = target::Target::new(Some(triple), false).unwrap();
+        let capi_config = fingerprint_config(import_library);
+        let build_targets = BuildTargets::new(
+            "foo",
+            &rustc_target,
+            dir,
+            library_types,
+            &capi_config,
+            false,
+        )
+        .unwrap();
+        let install_paths = InstallPaths {
+            subdir_name: "foo".into(),
+            destdir: None,
+            prefix: "/usr".into(),
+            libdir: "/usr/lib".into(),
+            includedir: "/usr/include".into(),
+            datadir: "/usr/share".into(),
+            bindir: "/usr/bin".into(),
+            pkgconfigdir: "/usr/lib/pkgconfig".into(),
+        };
+        FingerPrint::new(
+            &test_package_id("foo"),
+            dir,
+            &build_targets,
+            &install_paths,
+            &capi_config,
+        )
+    }
+
+    fn write_fingerprint_files(dir: &Path, files: &[&str]) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        for file in files {
+            std::fs::write(dir.join(file), b"contents").unwrap();
+        }
+    }
+
+    #[test]
+    fn fingerprint_tracks_generated_windows_import_outputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "cargo-c-fingerprint-generated-{}",
+            std::process::id()
+        ));
+        write_fingerprint_files(
+            &dir,
+            &[
+                "foo.dll",
+                "foo.lib",
+                "foo.h",
+                "foo.pc",
+                "foo-uninstalled.pc",
+            ],
+        );
+        let fp = windows_fingerprint(&dir, "x86_64-pc-windows-msvc", test_library_types(), true);
+
+        fp.store().unwrap();
+        assert!(
+            matches!(fp.state(), CacheState::Stale),
+            "missing .def and import library must invalidate the cache"
+        );
+
+        for file in ["foo.def", "foo.dll.lib"] {
+            std::fs::write(dir.join(file), b"contents").unwrap();
+        }
+        fp.store().unwrap();
+        assert!(matches!(fp.state(), CacheState::Valid { .. }));
+
+        std::fs::remove_file(dir.join("foo.dll.lib")).unwrap();
+        assert!(
+            matches!(fp.state(), CacheState::Stale),
+            "removing the import library must invalidate the cache"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_ignores_ungenerated_windows_import_outputs() {
+        let both = test_library_types();
+        let static_only = LibraryTypes {
+            staticlib: true,
+            cdylib: false,
+            rlib: false,
+        };
+        let shared_only = LibraryTypes {
+            staticlib: false,
+            cdylib: true,
+            rlib: false,
+        };
+        let cases: &[(&str, &str, LibraryTypes, bool, &[&str])] = &[
+            (
+                "static-only",
+                "x86_64-pc-windows-msvc",
+                static_only,
+                true,
+                &["foo.lib", "foo.h", "foo.pc", "foo-uninstalled.pc"],
+            ),
+            (
+                "import-disabled-msvc",
+                "x86_64-pc-windows-msvc",
+                shared_only,
+                false,
+                &["foo.dll", "foo.h", "foo.pc", "foo-uninstalled.pc"],
+            ),
+            (
+                "import-disabled-gnu",
+                "x86_64-pc-windows-gnu",
+                shared_only,
+                false,
+                &[
+                    "foo.dll",
+                    "foo.def",
+                    "foo.h",
+                    "foo.pc",
+                    "foo-uninstalled.pc",
+                ],
+            ),
+            (
+                "shared-msvc",
+                "x86_64-pc-windows-msvc",
+                both,
+                true,
+                &[
+                    "foo.dll",
+                    "foo.lib",
+                    "foo.def",
+                    "foo.dll.lib",
+                    "foo.h",
+                    "foo.pc",
+                    "foo-uninstalled.pc",
+                ],
+            ),
+        ];
+
+        for (name, triple, library_types, import_library, files) in cases {
+            let dir = std::env::temp_dir()
+                .join(format!("cargo-c-fingerprint-{name}-{}", std::process::id()));
+            write_fingerprint_files(&dir, files);
+            let fp = windows_fingerprint(&dir, triple, *library_types, *import_library);
+            fp.store().unwrap();
+            assert!(fp.hash().unwrap().is_some(), "{name}");
+            assert!(matches!(fp.state(), CacheState::Valid { .. }), "{name}");
+
+            let next_invocation =
+                windows_fingerprint(&dir, triple, *library_types, *import_library);
+            assert!(
+                matches!(next_invocation.state(), CacheState::Valid { .. }),
+                "{name}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
