@@ -296,32 +296,28 @@ impl UnixLibNames {
     }
 
     fn links(&self, install_path_lib: &Path) -> anyhow::Result<()> {
-        if self.with_main_ver != self.with_full_ver {
+        let link = |name: &str| -> anyhow::Result<()> {
+            let destination = install_path_lib.join(name);
             let mut ln_sf = std::process::Command::new("ln");
-            ln_sf.arg("-sf");
-            ln_sf
-                .arg(&self.with_full_ver)
-                .arg(install_path_lib.join(&self.with_main_ver));
-            let _ = ln_sf.status().with_context(|| {
+            ln_sf.arg("-sf").arg(&self.with_full_ver).arg(&destination);
+            let status = ln_sf.status().with_context(|| {
                 format!(
-                    "failed to create library symlink in `{}`",
-                    install_path_lib.display()
+                    "failed to create library symlink `{}`",
+                    destination.display()
                 )
             })?;
-        }
+            anyhow::ensure!(
+                status.success(),
+                "failed to create library symlink `{}`: `ln -sf` exited with {status}",
+                destination.display()
+            );
+            Ok(())
+        };
 
-        let mut ln_sf = std::process::Command::new("ln");
-        ln_sf.arg("-sf");
-        ln_sf
-            .arg(&self.with_full_ver)
-            .arg(install_path_lib.join(&self.canonical));
-        let _ = ln_sf.status().with_context(|| {
-            format!(
-                "failed to create library symlink in `{}`",
-                install_path_lib.display()
-            )
-        })?;
-        Ok(())
+        if self.with_main_ver != self.with_full_ver {
+            link(&self.with_main_ver)?;
+        }
+        link(&self.canonical)
     }
 
     pub(crate) fn install(
@@ -344,7 +340,7 @@ impl UnixLibNames {
 #[cfg(test)]
 mod unix_lib_names_tests {
     use super::*;
-    use crate::build::LibraryCApiConfig;
+    use crate::build::{LibraryCApiConfig, VersionSuffix};
     use semver::Version;
 
     fn lib(plugin: bool) -> LibraryCApiConfig {
@@ -376,6 +372,40 @@ mod unix_lib_names_tests {
     fn plugin_dylib_has_no_lib_prefix() {
         let n = UnixLibNames::new(LibType::Dylib, &lib(true)).unwrap();
         assert_eq!(n.canonical, "pam_cgroup.dylib");
+    }
+
+    #[cfg(unix)]
+    fn assert_links_fail(version_suffix_components: Option<VersionSuffix>, name: &str) {
+        let dir = std::env::temp_dir().join(format!("cargo-c-links-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let install_path_lib = dir.join("regular-file");
+        std::fs::write(&install_path_lib, b"not a directory").unwrap();
+
+        let mut library = lib(false);
+        library.version_suffix_components = version_suffix_components;
+        let names = UnixLibNames::new(LibType::So, &library).unwrap();
+        let error = names.links(&install_path_lib).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("failed to create library symlink"),
+            "{error}"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_report_main_version_symlink_failure() {
+        assert_links_fail(None, "main");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_report_canonical_symlink_failure() {
+        assert_links_fail(Some(VersionSuffix::MajorMinorPatch), "canonical");
     }
 }
 
