@@ -425,6 +425,8 @@ struct FingerPrint {
     root_output: PathBuf,
     build_targets: BuildTargets,
     install_paths: InstallPaths,
+    /// Generated files that must exist for a cached build to be installable.
+    auxiliary_outputs: Vec<PathBuf>,
     static_libs: String,
     hasher: DefaultHasher,
 }
@@ -447,11 +449,26 @@ impl FingerPrint {
 
         capi_config.hash(&mut hasher);
 
+        let mut auxiliary_outputs = vec![
+            build_targets.pc.clone(),
+            root_output.join(format!(
+                "{}-uninstalled.pc",
+                capi_config.pkg_config.filename
+            )),
+        ];
+        if let Some(cmake) = capi_config.enabled_cmake_config() {
+            auxiliary_outputs
+                .push(root_output.join(crate::cmake_config_gen::config_file_name(&cmake.name)));
+            auxiliary_outputs
+                .push(root_output.join(crate::cmake_config_gen::version_file_name(&cmake.name)));
+        }
+
         Self {
             id: id.to_owned(),
             root_output: root_output.to_owned(),
             build_targets: build_targets.clone(),
             install_paths: install_paths.clone(),
+            auxiliary_outputs,
             static_libs: String::new(),
             hasher,
         }
@@ -467,6 +484,7 @@ impl FingerPrint {
         }
         paths.extend(&self.build_targets.static_lib);
         paths.extend(&self.build_targets.shared_lib);
+        paths.extend(&self.auxiliary_outputs);
 
         for path in paths.iter() {
             if let Ok(buf) = read_bytes(path) {
@@ -2441,7 +2459,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let static_lib = dir.join("libfoo.a");
         std::fs::write(&static_lib, b"contents").unwrap();
-        std::fs::write(dir.join("foo.h"), b"header").unwrap();
+        let auxiliary_files = [
+            "foo.pc",
+            "foo-uninstalled.pc",
+            "foo-config.cmake",
+            "foo-config-version.cmake",
+            "foo.h",
+        ];
+        for file in &auxiliary_files {
+            std::fs::write(dir.join(file), b"contents").unwrap();
+        }
 
         let capi_config = CApiConfig {
             header: HeaderCApiConfig {
@@ -2472,7 +2499,11 @@ mod tests {
                 plugin: false,
             },
             install: InstallCApiConfig::default(),
-            cmake: None,
+            cmake: Some(CMakeCApiConfig {
+                name: "foo".into(),
+                namespace: "Foo".into(),
+                target: "foo".into(),
+            }),
         };
         let install_paths = InstallPaths {
             subdir_name: "foo".into(),
@@ -2513,6 +2544,20 @@ mod tests {
             fp.state(),
             CacheState::Valid { static_libs } if static_libs == "-lc"
         ));
+
+        for file in &auxiliary_files {
+            let path = dir.join(file);
+            std::fs::remove_file(&path).unwrap();
+            assert!(matches!(fp.state(), CacheState::Stale), "{file}");
+            std::fs::write(&path, b"contents").unwrap();
+            assert!(
+                matches!(
+                    fp.state(),
+                    CacheState::Valid { static_libs } if static_libs == "-lc"
+                ),
+                "{file}"
+            );
+        }
 
         std::fs::write(fp.path(), "hash = \"0\"\nstatic_libs = \"-lc\"\n").unwrap();
         assert!(matches!(fp.state(), CacheState::Stale));
