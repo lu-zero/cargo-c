@@ -73,6 +73,29 @@ jobs:
             RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
             cargo cinstall --verbose --release --prefix=/usr/local
 
+      - name: Install static library with generated files
+        if: runner.os != 'Windows'
+        working-directory: example-project
+        run: |
+          set -euo pipefail
+          destdir="$(mktemp -d)"
+          log="$(mktemp)"
+          trap 'rm -rf "$destdir" "$log"' EXIT
+          for pass in 1 2; do
+            rm -rf "$destdir"
+            CARGO_TERM_COLOR=never cargo cinstall --verbose --release --library-type staticlib --destdir "$destdir" --prefix=/usr 2>&1 | tee "$log"
+            if [ "$pass" -eq 2 ]; then
+              if grep -q 'Compiling example-project' "$log"; then
+                echo 'second install recompiled instead of reusing the cache' >&2
+                exit 1
+              fi
+              grep -q 'Fresh example-project' "$log"
+            fi
+            test -f "$destdir/usr/include/example-project-0.1/example_project/generated.h"
+            test -f "$destdir/usr/include/example-project-0.1/example_project/subdir/in_subdir.h"
+            test -f "$destdir/usr/include/otherplace/other_file.h"
+          done
+
       - name: Install into MSYS2 root
         if: runner.os == 'Windows'
         working-directory: example-project
