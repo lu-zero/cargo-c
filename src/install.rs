@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use clap::ArgMatches;
 use std::collections::HashSet;
 use std::io::ErrorKind;
@@ -220,17 +221,13 @@ pub(crate) enum LibType {
 }
 
 impl LibType {
-    pub(crate) fn from_build_targets(build_targets: &BuildTargets) -> Self {
+    pub(crate) fn from_build_targets(build_targets: &BuildTargets) -> Option<Self> {
         let target = &build_targets.target;
         match target.family() {
-            Some(TargetFamily::Elf) => LibType::So,
-            Some(TargetFamily::Apple) => LibType::Dylib,
-            Some(TargetFamily::Windows | TargetFamily::Cygwin) => LibType::Windows,
-            None => unimplemented!(
-                "The target {}-{} is not supported yet",
-                target.os,
-                target.env
-            ),
+            Some(TargetFamily::Elf) => Some(LibType::So),
+            Some(TargetFamily::Apple) => Some(LibType::Dylib),
+            Some(TargetFamily::Windows | TargetFamily::Cygwin) => Some(LibType::Windows),
+            None => None,
         }
     }
 }
@@ -298,14 +295,19 @@ impl UnixLibNames {
         }
     }
 
-    fn links(&self, install_path_lib: &Path) {
+    fn links(&self, install_path_lib: &Path) -> anyhow::Result<()> {
         if self.with_main_ver != self.with_full_ver {
             let mut ln_sf = std::process::Command::new("ln");
             ln_sf.arg("-sf");
             ln_sf
                 .arg(&self.with_full_ver)
                 .arg(install_path_lib.join(&self.with_main_ver));
-            let _ = ln_sf.status().unwrap();
+            let _ = ln_sf.status().with_context(|| {
+                format!(
+                    "failed to create library symlink in `{}`",
+                    install_path_lib.display()
+                )
+            })?;
         }
 
         let mut ln_sf = std::process::Command::new("ln");
@@ -313,7 +315,13 @@ impl UnixLibNames {
         ln_sf
             .arg(&self.with_full_ver)
             .arg(install_path_lib.join(&self.canonical));
-        let _ = ln_sf.status().unwrap();
+        let _ = ln_sf.status().with_context(|| {
+            format!(
+                "failed to create library symlink in `{}`",
+                install_path_lib.display()
+            )
+        })?;
+        Ok(())
     }
 
     pub(crate) fn install(
@@ -325,7 +333,7 @@ impl UnixLibNames {
     ) -> anyhow::Result<()> {
         if capi_config.library.versioning {
             copy(ws, shared_lib, install_path_lib.join(&self.with_full_ver))?;
-            self.links(install_path_lib);
+            self.links(install_path_lib)?;
         } else {
             copy(ws, shared_lib, install_path_lib.join(&self.canonical))?;
         }
@@ -441,7 +449,8 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
             copy(
                 ws,
                 &build_targets.pc,
-                dest.pc.join(build_targets.pc.file_name().unwrap()),
+                dest.pc
+                    .join(path_file_name(&build_targets.pc, "pkg-config output")?),
             )?;
         }
 
@@ -449,7 +458,7 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
             ws.gctx().shell().status("Installing", "header file")?;
             for (from, to) in build_targets.extra.include.iter() {
                 let to = dest.include.join(to);
-                create_dir_all(to.parent().unwrap())?;
+                create_dir_all(path_parent(&to, "install destination")?)?;
                 copy(ws, from, to)?;
             }
         }
@@ -458,7 +467,7 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
             ws.gctx().shell().status("Installing", "data file")?;
             for (from, to) in build_targets.extra.data.iter() {
                 let to = dest.data.join(to);
-                create_dir_all(to.parent().unwrap())?;
+                create_dir_all(path_parent(&to, "install destination")?)?;
                 copy(ws, from, to)?;
             }
         }
@@ -468,7 +477,7 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
                 .shell()
                 .status("Installing", "CMake package files")?;
             // Built next to the pkg-config file.
-            let built = build_targets.pc.parent().unwrap();
+            let built = path_parent(&build_targets.pc, "pkg-config output")?;
             let install_path_cmake = append_to_destdir(
                 pkg.install_paths.destdir.as_deref(),
                 &cmake_config_gen::install_dir(&pkg.install_paths.libdir, &cmake.name),
@@ -485,7 +494,12 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
         if let Some(ref static_lib) = build_targets.static_lib {
             if installs_c_library_artifacts(capi_config) {
                 ws.gctx().shell().status("Installing", "static library")?;
-                let file_name = build_targets.static_output_file_name().unwrap();
+                let file_name = build_targets.static_output_file_name().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "static library output for package `{}` has no file name",
+                        capi_config.library.name
+                    )
+                })?;
 
                 copy(ws, static_lib, dest.lib.join(file_name))?;
             }
@@ -494,14 +508,31 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
         if let Some(ref shared_lib) = build_targets.shared_lib {
             ws.gctx().shell().status("Installing", "shared library")?;
 
-            let lib_type = LibType::from_build_targets(build_targets);
+            let lib_type = LibType::from_build_targets(build_targets).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot install shared library for unsupported target {}-{}",
+                    build_targets.target.os,
+                    build_targets.target.env
+                )
+            })?;
             match lib_type {
                 LibType::So | LibType::Dylib => {
-                    let lib = UnixLibNames::new(lib_type, &capi_config.library).unwrap();
+                    let lib =
+                        UnixLibNames::new(lib_type, &capi_config.library).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "cannot determine Unix library names for package `{}`",
+                                capi_config.library.name
+                            )
+                        })?;
                     lib.install(ws, capi_config, shared_lib, &dest.lib)?;
                 }
                 LibType::Windows => {
-                    let lib_name = build_targets.shared_output_file_name().unwrap();
+                    let lib_name = build_targets.shared_output_file_name().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "shared library output for package `{}` has no file name",
+                            capi_config.library.name
+                        )
+                    })?;
 
                     match dest.layout {
                         InstallLayout::Standard => {
@@ -513,11 +544,21 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
                         }
                     }
                     if capi_config.library.import_library {
-                        let impl_lib = build_targets.impl_lib.as_ref().unwrap();
-                        let impl_lib_name = impl_lib.file_name().unwrap();
+                        let impl_lib = build_targets.impl_lib.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "package `{}` enables `import_library` but has no import library output",
+                                capi_config.library.name
+                            )
+                        })?;
+                        let impl_lib_name = path_file_name(impl_lib, "import library output")?;
                         copy(ws, impl_lib, dest.lib.join(impl_lib_name))?;
-                        let def = build_targets.def.as_ref().unwrap();
-                        let def_name = def.file_name().unwrap();
+                        let def = build_targets.def.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "package `{}` enables `import_library` but has no definition output",
+                                capi_config.library.name
+                            )
+                        })?;
+                        let def_name = path_file_name(def, "definition output")?;
                         copy(ws, def, dest.lib.join(def_name))?;
                     }
                 }
@@ -527,16 +568,25 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
         if let Some(stdlib) = &pkg.dynamic_stdlib {
             stdlib_installs.insert((
                 stdlib.clone(),
-                dest.plain_lib.join(stdlib.file_name().unwrap()),
+                dest.plain_lib
+                    .join(path_file_name(stdlib, "Rust standard library output")?),
             ));
         }
 
         if let Some(dll) = &pkg.dynamic_stdlib_dll {
-            stdlib_installs.insert((dll.clone(), dest.bin.join(dll.file_name().unwrap())));
+            stdlib_installs.insert((
+                dll.clone(),
+                dest.bin
+                    .join(path_file_name(dll, "Rust standard library DLL")?),
+            ));
         }
 
         if let Some(pdb) = &pkg.dynamic_stdlib_pdb {
-            stdlib_installs.insert((pdb.clone(), dest.bin.join(pdb.file_name().unwrap())));
+            stdlib_installs.insert((
+                pdb.clone(),
+                dest.bin
+                    .join(path_file_name(pdb, "Rust standard library PDB")?),
+            ));
         }
 
         if let Some(ref debug_info) = build_targets.debug_info {
@@ -546,24 +596,34 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
                     .status("Installing", "debugging information")?;
 
                 let destination_path = match dest.layout {
-                    InstallLayout::Standard => build_targets
-                        .debug_info_file_name(&dest.bin, &dest.lib)
-                        .unwrap(),
-                    InstallLayout::Subdir => build_targets
-                        .debug_info_file_name(&dest.lib, &dest.lib)
-                        .unwrap(),
-                };
+                    InstallLayout::Standard => {
+                        build_targets.debug_info_file_name(&dest.bin, &dest.lib)
+                    }
+                    InstallLayout::Subdir => {
+                        build_targets.debug_info_file_name(&dest.lib, &dest.lib)
+                    }
+                }
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "cannot determine debugging information destination for package `{}`",
+                        capi_config.library.name
+                    )
+                })?;
 
-                create_dir_all(destination_path.parent().unwrap())?;
+                create_dir_all(path_parent(
+                    &destination_path,
+                    "debugging information destination",
+                )?)?;
                 if debug_info.is_dir() {
                     let files = debug_info.read_dir()?.collect::<Result<Vec<_>, _>>()?;
                     for f in files.iter() {
                         let src = f.path();
                         let file_name = src.strip_prefix(debug_info)?;
                         let dst = destination_path.join(file_name);
-                        match std::fs::create_dir_all(
-                            dst.parent().expect("Source path is not complete"),
-                        ) {
+                        match std::fs::create_dir_all(path_parent(
+                            &dst,
+                            "debugging information destination",
+                        )?) {
                             Ok(()) => Ok(()),
                             Err(v) => {
                                 if v.kind() == ErrorKind::AlreadyExists {
@@ -591,7 +651,7 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
             .shell()
             .status("Installing", "Rust standard library")?;
         for (from, to) in stdlib_installs {
-            create_dir_all(to.parent().unwrap())?;
+            create_dir_all(path_parent(&to, "Rust standard library destination")?)?;
             copy(ws, from, to)?;
         }
     }

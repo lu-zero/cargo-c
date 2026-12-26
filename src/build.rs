@@ -29,6 +29,23 @@ use crate::install::{InstallLayout, InstallPaths};
 use crate::pkg_config_gen::PkgConfig;
 use crate::target;
 
+pub(crate) fn path_file_name<'a>(
+    path: &'a Path,
+    description: &str,
+) -> anyhow::Result<&'a std::ffi::OsStr> {
+    path.file_name()
+        .ok_or_else(|| anyhow::anyhow!("{description} path `{}` has no file name", path.display()))
+}
+
+pub(crate) fn path_parent<'a>(path: &'a Path, description: &str) -> anyhow::Result<&'a Path> {
+    path.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{description} path `{}` has no parent directory",
+            path.display()
+        )
+    })
+}
+
 /// Build the C header
 fn build_include_file(
     ws: &Workspace,
@@ -78,7 +95,7 @@ fn copy_prebuilt_include_file(
     shell.status("Populating", "uninstalled header directory")?;
     for (from, to) in build_targets.extra.include.iter() {
         let to = root_output.join("include").join(to);
-        create_dir_all(to.parent().unwrap())?;
+        create_dir_all(path_parent(&to, "header install destination")?)?;
         copy(from, to)?;
     }
 
@@ -136,7 +153,13 @@ fn cmake_config(
 
     let library_dir = paths.lib_install_dir(capi_config);
     let versioning = capi_config.library.versioning;
-    let lib_type = LibType::from_build_targets(build_targets);
+    let lib_type = LibType::from_build_targets(build_targets).ok_or_else(|| {
+        anyhow::anyhow!(
+            "The target {}-{} is not supported yet",
+            rustc_target.os,
+            rustc_target.env
+        )
+    })?;
     let is_dylib = matches!(lib_type, LibType::Dylib);
 
     let shared = build_targets
@@ -383,10 +406,20 @@ fn build_implib_file(
 
         let lib_name = build_targets
             .shared_output_file_name()
-            .unwrap()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot build import library for `{name}` without a shared library output"
+                )
+            })?
             .into_string()
-            .unwrap();
-        let implib_path = build_targets.impl_lib.as_ref().unwrap();
+            .map_err(|_| {
+                anyhow::anyhow!("shared library output name for `{name}` is not valid UTF-8")
+            })?;
+        let implib_path = build_targets.impl_lib.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot build import library for `{name}`: target has no import library output"
+            )
+        })?;
 
         let implib_file = cargo_util::paths::create(implib_path)?;
         write_implib(implib_file, lib_name, machine_type, flavor, &def_contents)?;
@@ -1895,14 +1928,30 @@ impl LibraryTypes {
         }
     }
 
-    fn from_args(target: &target::Target, args: &ArgMatches, want_rlib: bool) -> Self {
-        Self {
+    fn from_args(
+        target: &target::Target,
+        args: &ArgMatches,
+        want_rlib: bool,
+    ) -> anyhow::Result<Self> {
+        let library_types = Self {
             rlib: want_rlib,
             ..match args.get_many::<String>("library-type") {
                 Some(library_types) => Self::from_library_types(target, library_types),
                 None => Self::from_target(target),
             }
+        };
+        library_types.validate(target)?;
+        Ok(library_types)
+    }
+
+    fn validate(self, target: &target::Target) -> anyhow::Result<()> {
+        if !self.staticlib && !self.cdylib {
+            anyhow::bail!(
+                "no C library type selected for target `{}-{}`; select at least one of `staticlib` or `cdylib`",
+                target.os, target.env
+            );
         }
+        Ok(())
     }
 
     fn from_library_types<S: AsRef<str>>(
@@ -1912,8 +1961,8 @@ impl LibraryTypes {
         let (mut staticlib, mut cdylib) = (false, false);
 
         for library_type in library_types {
-            staticlib |= library_type.as_ref() == "staticlib";
-            cdylib |= library_type.as_ref() == "cdylib";
+            staticlib |= library_type.as_ref().eq_ignore_ascii_case("staticlib");
+            cdylib |= library_type.as_ref().eq_ignore_ascii_case("cdylib");
         }
 
         // when os is none, a cdylib cannot be produced
@@ -1978,7 +2027,7 @@ pub fn cbuild(
 
     let rustc_target = target::Target::new(Some(&target), is_target_overridden)?;
 
-    let library_types = LibraryTypes::from_args(&rustc_target, args, tests);
+    let library_types = LibraryTypes::from_args(&rustc_target, args, tests)?;
 
     let profile = args.get_profile_name(default_profile, ProfileChecking::Custom)?;
 
@@ -2158,7 +2207,10 @@ pub fn cbuild(
                     build_targets.debug_info.as_ref(),
                 ) {
                     if from_debug_info.exists() {
-                        create_dir_all(to_debug_info.parent().unwrap())?;
+                        create_dir_all(path_parent(
+                            to_debug_info,
+                            "debugging information destination",
+                        )?)?;
                         if from_debug_info.is_dir() {
                             let files =
                                 from_debug_info.read_dir()?.collect::<Result<Vec<_>, _>>()?;
@@ -2166,9 +2218,10 @@ pub fn cbuild(
                                 let src = f.path();
                                 let file_name = src.strip_prefix(from_debug_info)?;
                                 let dst = to_debug_info.join(file_name);
-                                match std::fs::create_dir_all(
-                                    dst.parent().expect("Source path is not complete"),
-                                ) {
+                                match std::fs::create_dir_all(path_parent(
+                                    &dst,
+                                    "debugging information destination",
+                                )?) {
                                     Ok(()) => Ok(()),
                                     Err(v) => {
                                         if v.kind() == ErrorKind::AlreadyExists {
@@ -2235,8 +2288,13 @@ pub fn ctest(
     let mut cflags = OsString::new();
 
     for pkg in packages {
-        let static_lib_path = pkg.build_targets.static_lib.as_ref().unwrap();
-        let builddir = static_lib_path.parent().unwrap();
+        let static_lib_path = pkg.build_targets.static_lib.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "ctest requires a static library for package `{}`; select `staticlib` with `--library-type staticlib`",
+                pkg.capi_config.library.name
+            )
+        })?;
+        let builddir = path_parent(static_lib_path, "static library output")?;
 
         cflags.push("-I");
         cflags.push(builddir);
@@ -2298,6 +2356,35 @@ mod tests {
             cdylib: true,
             rlib: false,
         }
+    }
+
+    #[test]
+    fn library_types_require_a_c_library() {
+        let mut bare_metal = test_rustc_target();
+        bare_metal.os = "none".into();
+        assert!(LibraryTypes::from_target(&bare_metal)
+            .validate(&bare_metal)
+            .is_ok());
+        let types = LibraryTypes::from_library_types(&bare_metal, ["cdylib"].into_iter());
+        let error = types.validate(&bare_metal).unwrap_err();
+        assert!(error.to_string().contains("at least one"));
+
+        let linux = test_rustc_target();
+        let empty = LibraryTypes::from_library_types(&linux, std::iter::empty::<&str>());
+        assert!(empty.validate(&linux).is_err());
+        assert!(
+            LibraryTypes::from_library_types(&linux, ["staticlib"].into_iter())
+                .validate(&linux)
+                .is_ok()
+        );
+        let cdylib = LibraryTypes::from_library_types(&linux, ["cdylib"].into_iter());
+        assert!(cdylib.validate(&linux).is_ok());
+        assert!(cdylib.only_cdylib());
+
+        let mixed_case =
+            LibraryTypes::from_library_types(&linux, ["StAtIcLiB", "CdYlIb"].into_iter());
+        assert!(mixed_case.staticlib && mixed_case.cdylib);
+        assert!(mixed_case.validate(&linux).is_ok());
     }
 
     #[test]
