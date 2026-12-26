@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+use cargo::workspace::Workspace;
+use cargo_util::paths::write;
+
 use crate::build::CApiConfig;
 use crate::install::InstallPaths;
 use std::path::{Component, Path, PathBuf};
@@ -301,6 +304,29 @@ impl PkgConfig {
 
         Ok(w)
     }
+}
+
+fn build_pc_file(name: &str, root_output: &Path, pc: &PkgConfig) -> anyhow::Result<()> {
+    let pc_path = root_output.join(format!("{name}.pc"));
+    let buf = pc.render();
+
+    write(pc_path, buf)
+}
+
+pub(crate) fn build_pc_files(
+    ws: &Workspace,
+    filename: &str,
+    root_output: &Path,
+    pc: &PkgConfig,
+) -> anyhow::Result<()> {
+    ws.gctx().shell().status("Building", "pkg-config files")?;
+    build_pc_file(filename, root_output, pc)?;
+    let pc_uninstalled = pc.uninstalled(root_output);
+    build_pc_file(
+        &format!("{filename}-uninstalled"),
+        root_output,
+        &pc_uninstalled,
+    )
 }
 
 #[cfg(test)]
