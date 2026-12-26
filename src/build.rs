@@ -1280,12 +1280,39 @@ struct BuildOutputs {
     out_dirs: HashMap<PackageId, PathBuf>,
 }
 
-/// Resolved post-build inputs for one package.
+/// Resolved post-build freshness for one package. A stale cache without a
+/// rebuild remains an error in `for_package`, not a usable output state.
 #[derive(Debug)]
-struct PackageBuildOutputs {
-    rebuilt: bool,
-    pkg_config_static_libs: String,
-    static_libs: String,
+enum PackageFreshness {
+    Rebuilt {
+        pkg_config_static_libs: String,
+        static_libs: String,
+    },
+    Reused {
+        static_libs: String,
+    },
+}
+
+impl PackageFreshness {
+    fn rebuilt(&self) -> bool {
+        matches!(self, Self::Rebuilt { .. })
+    }
+
+    fn pkg_config_static_libs(&self) -> &str {
+        match self {
+            Self::Rebuilt {
+                pkg_config_static_libs,
+                ..
+            } => pkg_config_static_libs,
+            Self::Reused { .. } => "",
+        }
+    }
+
+    fn static_libs(&self) -> &str {
+        match self {
+            Self::Rebuilt { static_libs, .. } | Self::Reused { static_libs } => static_libs,
+        }
+    }
 }
 
 impl BuildOutputs {
@@ -1295,31 +1322,30 @@ impl BuildOutputs {
         cache_state: &CacheState,
         library_types: LibraryTypes,
         rustc_target: &target::Target,
-    ) -> anyhow::Result<PackageBuildOutputs> {
-        let rebuilt = self.rebuilt.contains(id);
-        let (pkg_config_static_libs, static_libs) = if rebuilt {
-            if library_types.only_cdylib() {
+    ) -> anyhow::Result<PackageFreshness> {
+        if self.rebuilt.contains(id) {
+            let (pkg_config_static_libs, static_libs) = if library_types.only_cdylib() {
                 (String::new(), String::new())
             } else if let Some(libs) = self.link_line.get(id) {
                 (static_libraries(libs, rustc_target), libs.clone())
             } else {
                 (String::new(), String::new())
-            }
+            };
+            Ok(PackageFreshness::Rebuilt {
+                pkg_config_static_libs,
+                static_libs,
+            })
         } else {
             match cache_state {
-                CacheState::Valid { static_libs } => (String::new(), static_libs.clone()),
+                CacheState::Valid { static_libs } => Ok(PackageFreshness::Reused {
+                    static_libs: static_libs.clone(),
+                }),
                 CacheState::Stale => anyhow::bail!(
                     "cache for package {} is stale but cargo did not rebuild it",
                     id.name()
                 ),
             }
-        };
-
-        Ok(PackageBuildOutputs {
-            rebuilt,
-            pkg_config_static_libs,
-            static_libs,
-        })
+        }
     }
 }
 
@@ -2102,16 +2128,14 @@ pub fn cbuild(
             .out_dirs
             .get(&cpkg.finger_print.id)
             .map(|p| p.as_path());
-        let PackageBuildOutputs {
-            rebuilt,
-            pkg_config_static_libs,
-            static_libs,
-        } = outputs.for_package(
+        let freshness = outputs.for_package(
             &cpkg.finger_print.id,
             cache_state,
             library_types,
             &rustc_target,
         )?;
+        let rebuilt = freshness.rebuilt();
+        let pkg_config_static_libs = freshness.pkg_config_static_libs();
 
         let deployed_stdlib = if dynamic.enabled_for(&cpkg.finger_print.id) && library_types.cdylib
         {
@@ -2119,7 +2143,7 @@ pub fn cbuild(
         } else {
             &empty_stdlib
         };
-        cpkg.finish_build(static_libs, deployed_stdlib, out_dir)?;
+        cpkg.finish_build(freshness.static_libs().to_owned(), deployed_stdlib, out_dir)?;
 
         if cpkg.capi_config.header.generation {
             let mut header_name = PathBuf::from(&cpkg.capi_config.header.name);
@@ -2137,9 +2161,9 @@ pub fn cbuild(
 
             let mut pc = PkgConfig::from_workspace(name, &cpkg.install_paths, args, capi_config);
             if library_types.only_staticlib() {
-                pc.add_lib(&pkg_config_static_libs);
+                pc.add_lib(pkg_config_static_libs);
             }
-            pc.add_lib_private(&pkg_config_static_libs);
+            pc.add_lib_private(pkg_config_static_libs);
             if let Some(stdlib) = &cpkg.dynamic_stdlib {
                 // The stdlib is installed in $PREFIX/lib, which may not be
                 // covered by ${libdir} when install_subdir is in effect.
@@ -2155,7 +2179,7 @@ pub fn cbuild(
                     capi_config,
                     build_targets,
                     &cpkg.install_paths,
-                    &pkg_config_static_libs,
+                    pkg_config_static_libs,
                     cpkg.dynamic_stdlib.as_deref(),
                     &rustc_target,
                 )?;
@@ -2512,8 +2536,8 @@ mod tests {
                 &rustc_target,
             )
             .unwrap();
-        assert!(dirty.rebuilt);
-        assert_eq!(dirty.static_libs, " -lc");
+        assert!(dirty.rebuilt());
+        assert_eq!(dirty.static_libs(), " -lc");
 
         let fresh = outputs
             .for_package(
@@ -2525,8 +2549,9 @@ mod tests {
                 &rustc_target,
             )
             .unwrap();
-        assert!(!fresh.rebuilt);
-        assert_eq!(fresh.static_libs, " -lc -lm");
+        assert!(!fresh.rebuilt());
+        assert_eq!(fresh.static_libs(), " -lc -lm");
+        assert_eq!(fresh.pkg_config_static_libs(), "");
     }
 
     #[test]
