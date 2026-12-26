@@ -223,15 +223,19 @@ impl PkgConfig {
     }
 
     pub fn set_libs<S: AsRef<str>>(&mut self, lib: S) -> &mut Self {
-        let lib = lib.as_ref().to_owned();
+        let lib = lib.as_ref();
         self.libs.clear();
-        self.libs.push(lib);
+        if !lib.trim().is_empty() {
+            self.libs.push(lib.to_owned());
+        }
         self
     }
 
     pub fn add_lib<S: AsRef<str>>(&mut self, lib: S) -> &mut Self {
-        let lib = lib.as_ref().to_owned();
-        self.libs.push(lib);
+        let lib = lib.as_ref();
+        if !lib.trim().is_empty() {
+            self.libs.push(lib.to_owned());
+        }
         self
     }
 
@@ -249,15 +253,19 @@ impl PkgConfig {
     }
 
     pub fn set_libs_private<S: AsRef<str>>(&mut self, lib: S) -> &mut Self {
-        let lib = lib.as_ref().to_owned();
+        let lib = lib.as_ref();
         self.libs_private.clear();
-        self.libs_private.push(lib);
+        if !lib.trim().is_empty() {
+            self.libs_private.push(lib.to_owned());
+        }
         self
     }
 
     pub fn add_lib_private<S: AsRef<str>>(&mut self, lib: S) -> &mut Self {
-        let lib = lib.as_ref().to_owned();
-        self.libs_private.push(lib);
+        let lib = lib.as_ref();
+        if !lib.trim().is_empty() {
+            self.libs_private.push(lib.to_owned());
+        }
         self
     }
 
@@ -514,6 +522,28 @@ mod test {
         assert!(PkgConfig::new("foo", &config_with_cflags(false, None))
             .render()
             .contains("Cflags: \n"));
+    }
+
+    #[test]
+    fn empty_library_flags_are_not_rendered() {
+        let mut static_pkg = PkgConfig::new("foo", &sample_capi_config(None));
+        static_pkg.add_lib("").add_lib_private("");
+        let rendered = static_pkg.render();
+        assert!(
+            rendered.contains("Libs: -L${libdir} -lfoo\n"),
+            "empty static flags must not leave a trailing space:\n{rendered}"
+        );
+        assert!(!rendered.contains("Libs.private:"), "{rendered}");
+
+        let mut shared_pkg = PkgConfig::new("foo", &sample_capi_config(None));
+        shared_pkg.add_lib_private("  ");
+        assert!(!shared_pkg.render().contains("Libs.private:"));
+
+        let mut non_empty = PkgConfig::new("foo", &sample_capi_config(None));
+        non_empty.add_lib("-lc").add_lib_private("-lm");
+        let rendered = non_empty.render();
+        assert!(rendered.contains("Libs: -L${libdir} -lfoo -lc\n"));
+        assert!(rendered.contains("Libs.private: -lm\n"));
     }
 
     #[test]
