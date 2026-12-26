@@ -250,10 +250,15 @@ fn write_implib<W: std::io::Write + std::io::Seek>(
     Ok(w)
 }
 
+const CACHE_FORMAT: u32 = 1;
+
 /// State of the cargo-c cache file for one package, resolved before compiling.
 #[derive(Debug)]
 enum CacheState {
-    Valid { static_libs: String },
+    Valid {
+        static_libs: String,
+        out_dir: Option<PathBuf>,
+    },
     Stale,
 }
 
@@ -266,6 +271,8 @@ struct FingerPrint {
     /// Generated files that must exist for a cached build to be installable.
     auxiliary_outputs: Vec<PathBuf>,
     static_libs: String,
+    /// Build-script output directory captured for this build, if any.
+    out_dir: Option<PathBuf>,
     hasher: DefaultHasher,
 }
 
@@ -273,6 +280,11 @@ struct FingerPrint {
 struct Cache {
     hash: String,
     static_libs: String,
+    #[serde(default)]
+    format: u32,
+    /// Relative to `root_output` when possible, absolute otherwise.
+    #[serde(default)]
+    out_dir: Option<PathBuf>,
 }
 
 impl FingerPrint {
@@ -314,6 +326,7 @@ impl FingerPrint {
             install_paths: install_paths.clone(),
             auxiliary_outputs,
             static_libs: String::new(),
+            out_dir: None,
             hasher,
         }
     }
@@ -363,18 +376,35 @@ impl FingerPrint {
     /// Resolve the on-disk cache into an explicit state before compilation.
     fn state(&self) -> CacheState {
         match (self.load_previous(), self.hash()) {
-            (Ok(prev), Ok(Some(current))) if prev.hash == current => CacheState::Valid {
-                static_libs: prev.static_libs,
-            },
+            (Ok(prev), Ok(Some(current)))
+                if prev.hash == current && prev.format == CACHE_FORMAT =>
+            {
+                let out_dir = prev.out_dir.map(|path| self.root_output.join(path));
+                if out_dir.as_ref().is_some_and(|path| !path.is_dir()) {
+                    CacheState::Stale
+                } else {
+                    CacheState::Valid {
+                        static_libs: prev.static_libs,
+                        out_dir,
+                    }
+                }
+            }
             _ => CacheState::Stale,
         }
     }
 
     fn store(&self) -> anyhow::Result<()> {
         if let Some(hash) = self.hash()? {
+            let out_dir = self.out_dir.as_ref().map(|path| {
+                path.strip_prefix(&self.root_output)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| path.clone())
+            });
             let cache = Cache {
                 hash,
                 static_libs: self.static_libs.to_owned(),
+                format: CACHE_FORMAT,
+                out_dir,
             };
             let buf = toml::to_string(&cache)?;
             write(self.path(), buf)?;
@@ -1148,7 +1178,7 @@ impl BuildOutputs {
             })
         } else {
             match cache_state {
-                CacheState::Valid { static_libs } => Ok(PackageFreshness::Reused {
+                CacheState::Valid { static_libs, .. } => Ok(PackageFreshness::Reused {
                     static_libs: static_libs.clone(),
                 }),
                 CacheState::Stale => anyhow::bail!(
@@ -1173,14 +1203,17 @@ enum CompileOutcome {
 struct Exec {
     rebuilt: Mutex<HashSet<PackageId>>,
     link_line: Mutex<HashMap<PackageId, String>>,
+    out_dirs: Mutex<HashMap<PackageId, PathBuf>>,
 }
 
 impl Exec {
     fn outputs(&self, out_dirs: HashMap<PackageId, PathBuf>) -> BuildOutputs {
+        let mut captured_out_dirs = self.out_dirs.lock().unwrap().clone();
+        captured_out_dirs.extend(out_dirs);
         BuildOutputs {
             rebuilt: self.rebuilt.lock().unwrap().clone(),
             link_line: self.link_line.lock().unwrap().clone(),
-            out_dirs,
+            out_dirs: captured_out_dirs,
         }
     }
 }
@@ -1201,6 +1234,16 @@ impl Executor for Exec {
     ) -> (ExecStats, CargoResult<()>) {
         if mode == CompileMode::Build && target.is_lib() {
             self.rebuilt.lock().unwrap().insert(id);
+            if let Some(out_dir) = cmd
+                .get_envs()
+                .get("OUT_DIR")
+                .and_then(|value| value.as_ref())
+            {
+                self.out_dirs
+                    .lock()
+                    .unwrap()
+                    .insert(id, PathBuf::from(out_dir));
+            }
         }
         let (stats, result) = cmd.exec_with_streaming(
             on_stdout_line,
@@ -1724,6 +1767,7 @@ impl CPackage {
         out_dir: Option<&Path>,
     ) -> anyhow::Result<()> {
         self.finger_print.static_libs = static_libs;
+        self.finger_print.out_dir = out_dir.map(Path::to_path_buf);
         self.dynamic_stdlib.clone_from(&dynamic_stdlib.library);
         self.dynamic_stdlib_dll.clone_from(&dynamic_stdlib.dll);
         self.dynamic_stdlib_pdb.clone_from(&dynamic_stdlib.pdb);
@@ -1935,10 +1979,10 @@ pub fn cbuild(
     let empty_stdlib = StdlibArtifacts::default();
 
     for (cpkg, cache_state) in members.iter_mut().zip(&cache_states) {
-        let out_dir = outputs
-            .out_dirs
-            .get(&cpkg.finger_print.id)
-            .map(|p| p.as_path());
+        let cached_out_dir = match cache_state {
+            CacheState::Valid { out_dir, .. } => out_dir.as_deref(),
+            CacheState::Stale => None,
+        };
         let freshness = outputs.for_package(
             &cpkg.finger_print.id,
             cache_state,
@@ -1946,6 +1990,11 @@ pub fn cbuild(
             &rustc_target,
         )?;
         let rebuilt = freshness.rebuilt();
+        let out_dir = outputs
+            .out_dirs
+            .get(&cpkg.finger_print.id)
+            .map(|p| p.as_path())
+            .or(if rebuilt { None } else { cached_out_dir });
         let pkg_config_static_libs = freshness.pkg_config_static_libs();
 
         let deployed_stdlib = if dynamic.enabled_for(&cpkg.finger_print.id) && library_types.cdylib
@@ -2359,6 +2408,7 @@ mod tests {
                 &fresh_id,
                 &CacheState::Valid {
                     static_libs: " -lc -lm".into(),
+                    out_dir: None,
                 },
                 test_library_types(),
                 &rustc_target,
@@ -2473,8 +2523,29 @@ mod tests {
         fp.store().unwrap();
         assert!(matches!(
             fp.state(),
-            CacheState::Valid { static_libs } if static_libs == "-lc"
+            CacheState::Valid { static_libs, .. } if static_libs == "-lc"
         ));
+        let next_invocation =
+            FingerPrint::new(&id, &dir, &build_targets, &install_paths, &capi_config);
+        assert!(matches!(
+            next_invocation.state(),
+            CacheState::Valid { out_dir: None, .. }
+        ));
+
+        let out_dir = dir.join("build/foo/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        fp.out_dir = Some(out_dir.clone());
+        fp.store().unwrap();
+        let next_invocation =
+            FingerPrint::new(&id, &dir, &build_targets, &install_paths, &capi_config);
+        assert!(matches!(
+            next_invocation.state(),
+            CacheState::Valid { out_dir: cached, .. }
+                if cached.as_deref() == Some(out_dir.as_path())
+        ));
+        std::fs::remove_dir_all(&out_dir).unwrap();
+        assert!(matches!(next_invocation.state(), CacheState::Stale));
+        std::fs::create_dir_all(&out_dir).unwrap();
 
         for file in &auxiliary_files {
             let path = dir.join(file);
@@ -2484,16 +2555,44 @@ mod tests {
             assert!(
                 matches!(
                     fp.state(),
-                    CacheState::Valid { static_libs } if static_libs == "-lc"
+                    CacheState::Valid { static_libs, .. } if static_libs == "-lc"
                 ),
                 "{file}"
             );
         }
 
-        std::fs::write(fp.path(), "hash = \"0\"\nstatic_libs = \"-lc\"\n").unwrap();
-        assert!(matches!(fp.state(), CacheState::Stale));
+        std::fs::write(
+            fp.path(),
+            "hash = \"0\"\nstatic_libs = \"-lc\"\nformat = 1\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(fp.state(), CacheState::Stale),
+            "a current-format cache with the wrong hash must be stale"
+        );
+
+        let current_hash = fp.hash().unwrap().unwrap();
+        std::fs::write(
+            fp.path(),
+            format!("hash = \"{current_hash}\"\nstatic_libs = \"-lc\"\n"),
+        )
+        .unwrap();
+        assert!(
+            matches!(fp.state(), CacheState::Stale),
+            "an old cache format must be rebuilt once even when its hash matches"
+        );
 
         fp.store().unwrap();
+        assert!(matches!(fp.state(), CacheState::Valid { .. }));
+        fp.out_dir = None;
+        fp.store().unwrap();
+        let next_invocation =
+            FingerPrint::new(&id, &dir, &build_targets, &install_paths, &capi_config);
+        assert!(matches!(
+            next_invocation.state(),
+            CacheState::Valid { out_dir: None, .. }
+        ));
+
         std::fs::remove_file(&static_lib).unwrap();
         assert!(matches!(fp.state(), CacheState::Stale));
 
