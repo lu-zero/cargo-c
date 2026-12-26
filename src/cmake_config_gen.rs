@@ -57,6 +57,51 @@ pub struct CMakeConfig {
     pub pointer_width: Option<u32>,
 }
 
+/// The dependency lookups and interface targets a configuration needs,
+/// computed once so emission and link properties cannot disagree.
+struct LookupPlan<'a> {
+    shared_public: &'a [String],
+    all: Option<Vec<String>>,
+    private_compile: Option<&'a [String]>,
+    static_requires: bool,
+}
+
+impl<'a> LookupPlan<'a> {
+    fn new(config: &'a CMakeConfig) -> Self {
+        let shared_public = if config.shared.is_some() {
+            config.requires.as_slice()
+        } else {
+            &[]
+        };
+        let private_compile = if config.shared.is_some() && !config.requires_private.is_empty() {
+            Some(config.requires_private.as_slice())
+        } else {
+            None
+        };
+        let any_modules = !config.requires.is_empty() || !config.requires_private.is_empty();
+        let all = if any_modules && (config.static_lib.is_some() || private_compile.is_some()) {
+            Some(
+                config
+                    .requires
+                    .iter()
+                    .chain(&config.requires_private)
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let static_requires = config.static_lib.is_some() && all.is_some();
+
+        Self {
+            shared_public,
+            all,
+            private_compile,
+            static_requires,
+        }
+    }
+}
+
 const PREFIX_VARIABLE: &str = "_cargo_c_import_prefix";
 
 /// `<libdir>/cmake/<name>`, one of the locations `find_package` searches.
@@ -79,10 +124,21 @@ pub fn version_file_name(name: &str) -> String {
 /// (`glib-2.0 >= 2.56` becomes `glib-2.0>=2.56`). Malformed operator
 /// sequences are rejected instead of being silently rewritten.
 pub fn module_specs(requires: &str) -> Result<Vec<String>, String> {
+    enum Token {
+        Word(String),
+        Operator(String),
+    }
+
+    #[derive(Clone, Copy)]
+    enum ParseState {
+        StartOrVersion,
+        Module,
+    }
+
     let is_operator = |c: char| matches!(c, '<' | '>' | '=' | '!');
     let is_separator = |c: char| c == ',' || c.is_whitespace();
     // Words and operators, whatever whitespace surrounds the operators.
-    let mut tokens: Vec<(bool, String)> = Vec::new();
+    let mut tokens: Vec<Token> = Vec::new();
     let mut chars = requires.chars().peekable();
     while let Some(&c) = chars.peek() {
         if is_separator(c) {
@@ -97,41 +153,50 @@ pub fn module_specs(requires: &str) -> Result<Vec<String>, String> {
                 token.push(c);
                 chars.next();
             }
-            tokens.push((operator, token));
+            tokens.push(if operator {
+                Token::Operator(token)
+            } else {
+                Token::Word(token)
+            });
         }
     }
     let mut specs: Vec<String> = Vec::new();
     let mut tokens = tokens.into_iter();
-    let mut accepts_operator = false;
-    while let Some((operator, token)) = tokens.next() {
-        if operator {
-            if !matches!(token.as_str(), "=" | "!=" | ">" | "<" | ">=" | "<=") {
-                return Err(format!("unsupported operator {token:?} in {requires:?}"));
-            }
-            if !accepts_operator {
-                return Err(format!("unexpected operator {token:?} in {requires:?}"));
-            }
-            match tokens.next() {
-                Some((false, version)) => {
-                    let last = specs
-                        .last_mut()
-                        .expect("operator acceptance requires a module");
-                    last.push_str(&token);
-                    last.push_str(&version);
-                    accepts_operator = false;
+    // An operator is accepted only immediately after a module word, not after
+    // a version. This distinction cannot be derived from `specs.last()`.
+    let mut state = ParseState::StartOrVersion;
+    while let Some(token) = tokens.next() {
+        match token {
+            Token::Operator(token) => {
+                if !matches!(token.as_str(), "=" | "!=" | ">" | "<" | ">=" | "<=") {
+                    return Err(format!("unsupported operator {token:?} in {requires:?}"));
                 }
-                Some((true, next)) => {
-                    return Err(format!(
-                        "operator {token:?} is followed by operator {next:?} in {requires:?}"
-                    ));
+                if matches!(state, ParseState::StartOrVersion) {
+                    return Err(format!("unexpected operator {token:?} in {requires:?}"));
                 }
-                None => {
-                    return Err(format!("operator {token:?} has no version in {requires:?}"));
+                match tokens.next() {
+                    Some(Token::Word(version)) => {
+                        let Some(last_spec) = specs.last_mut() else {
+                            return Err(format!("unexpected operator {token:?} in {requires:?}"));
+                        };
+                        last_spec.push_str(&token);
+                        last_spec.push_str(&version);
+                        state = ParseState::StartOrVersion;
+                    }
+                    Some(Token::Operator(next)) => {
+                        return Err(format!(
+                            "operator {token:?} is followed by operator {next:?} in {requires:?}"
+                        ));
+                    }
+                    None => {
+                        return Err(format!("operator {token:?} has no version in {requires:?}"));
+                    }
                 }
             }
-        } else {
-            specs.push(token);
-            accepts_operator = true;
+            Token::Word(token) => {
+                specs.push(token);
+                state = ParseState::Module;
+            }
         }
     }
     Ok(specs)
@@ -209,6 +274,75 @@ impl CMakeConfig {
     /// `<namespace>::<target>`, the target a consumer links.
     pub fn target_name(&self) -> String {
         format!("{}::{}", self.namespace, self.target)
+    }
+
+    /// Reject CMake generator expressions in values that are meant to be
+    /// literal. CMake evaluates them after quoted-argument unescaping, so
+    /// `escape` alone cannot neutralize them in target properties.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        fn check(field: &str, value: &str) -> Result<(), String> {
+            if value.contains("$<") {
+                Err(format!(
+                    "{field}: CMake generator expressions ($<...>) are not supported in literal values"
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        check("cmake.name", &self.name)?;
+        check("cmake.namespace", &self.namespace)?;
+        check("cmake.target", &self.target)?;
+        check("pkg_config.version", &self.version)?;
+        for (field, path) in [
+            ("prefix", &self.prefix),
+            ("libdir", &self.libdir),
+            ("library_dir", &self.library_dir),
+            ("bindir", &self.bindir),
+            ("includedir_root", &self.includedir_root),
+        ] {
+            check(field, &path.to_string_lossy())?;
+        }
+        if let Some(includedir) = &self.includedir {
+            check("includedir", &includedir.to_string_lossy())?;
+        }
+        if let Some(flags) = &self.compile_flags {
+            check("pkg_config.cflags", flags)?;
+        }
+        for (field, modules) in [
+            ("pkg_config.requires", &self.requires),
+            ("pkg_config.requires_private", &self.requires_private),
+        ] {
+            for module in modules {
+                check(field, module)?;
+            }
+        }
+        if let Some(stdlib) = &self.stdlib {
+            check("stdlib", stdlib)?;
+        }
+        match &self.shared {
+            Some(SharedLibrary::Unix { file, soname }) => {
+                check("shared library file", file)?;
+                if let Some(soname) = soname {
+                    check("shared library soname", soname)?;
+                }
+            }
+            Some(SharedLibrary::Windows {
+                dll,
+                import_library,
+            }) => {
+                check("shared library DLL", dll)?;
+                check("shared library import library", import_library)?;
+            }
+            None => {}
+        }
+        if let Some(static_lib) = &self.static_lib {
+            check("static library file", &static_lib.file)?;
+            for library in &static_lib.link_libraries {
+                check("static library link item", library)?;
+            }
+        }
+        Ok(())
     }
 
     /// A path as the configuration file writes it: relative to the computed
@@ -294,31 +428,6 @@ impl CMakeConfig {
         format!("_cargo_c_{name}_{kind}")
     }
 
-    /// The modules the shared target links: the public ones, when a shared
-    /// library is installed.
-    fn shared_modules(&self) -> &[String] {
-        if self.shared.is_some() {
-            &self.requires
-        } else {
-            &[]
-        }
-    }
-
-    /// Whether the lookup of every declared module is needed: for the static
-    /// target's `--static` metadata, or for the private modules' compile
-    /// requirements on the shared target.
-    fn needs_all_modules(&self) -> bool {
-        let any = !self.requires.is_empty() || !self.requires_private.is_empty();
-        any && (self.static_lib.is_some()
-            || (self.shared.is_some() && !self.requires_private.is_empty()))
-    }
-
-    /// Whether the shared target takes the private modules' compile
-    /// requirements (a public header may include their headers).
-    fn shared_private_compile(&self) -> bool {
-        self.shared.is_some() && !self.requires_private.is_empty()
-    }
-
     /// One `pkg_check_modules` call over module specifications; a module not
     /// found makes an optional `find_package` end not found instead of
     /// failing the configuration.
@@ -394,9 +503,8 @@ impl CMakeConfig {
     /// with the enclosing `find_package`'s `REQUIRED` and `QUIET`: the public
     /// modules as an imported target for the shared library, and every
     /// module's `--static` metadata as an interface target for the static one.
-    fn requires_lines(&self, out: &mut String) {
-        let shared = self.shared_modules();
-        if shared.is_empty() && !self.needs_all_modules() {
+    fn requires_lines(&self, out: &mut String, plan: &LookupPlan) {
+        if plan.shared_public.is_empty() && plan.all.is_none() {
             return;
         }
         let _ = writeln!(out, "include(CMakeFindDependencyMacro)");
@@ -428,28 +536,22 @@ endif()
         let _ = writeln!(out, "  list(APPEND _cargo_c_find_args REQUIRED)\nendif()");
         let _ = writeln!(out, "if(${{CMAKE_FIND_PACKAGE_NAME}}_FIND_QUIETLY)");
         let _ = writeln!(out, "  list(APPEND _cargo_c_find_args QUIET)\nendif()");
-        if !shared.is_empty() {
+        if !plan.shared_public.is_empty() {
             let prefix = self.lookup_name("requires");
-            self.lookup(out, &prefix, true, shared);
+            self.lookup(out, &prefix, true, plan.shared_public);
             let target = format!("PkgConfig::{prefix}");
             let flags = format!("{prefix}_CFLAGS_OTHER");
             let _ = writeln!(out, "_cargo_c_group_compile_options({target} {flags})");
         }
-        if self.needs_all_modules() {
-            let all: Vec<String> = self
-                .requires
-                .iter()
-                .chain(&self.requires_private)
-                .cloned()
-                .collect();
+        if let Some(all) = &plan.all {
             let prefix = self.lookup_name("all");
-            self.lookup(out, &prefix, false, &all);
-            if self.shared_private_compile() {
+            self.lookup(out, &prefix, false, all);
+            if let Some(private) = plan.private_compile {
                 // Public modules already come through their imported target.
                 // Look up the private modules separately so their compile
                 // requirements do not repeat the public options.
                 let private_prefix = self.lookup_name("private");
-                self.lookup(out, &private_prefix, false, &self.requires_private);
+                self.lookup(out, &private_prefix, false, private);
                 // Compile requirements only; the libraries stay static-only.
                 let target = self.lookup_name("private_compile");
                 let _ = writeln!(out, "if(NOT TARGET {target})");
@@ -463,7 +565,7 @@ endif()
                 let flags = format!("{private_prefix}_CFLAGS_OTHER");
                 let _ = writeln!(out, "_cargo_c_group_compile_options({target} {flags})");
             }
-            if self.static_lib.is_some() {
+            if plan.static_requires {
                 // `-framework X` arrives as two list items; a lone `X` would
                 // become `-lX`, so the pair is joined into one link item.
                 // The metadata's own -L directories, where a -l library is
@@ -558,7 +660,13 @@ endif()
         let _ = writeln!(out, "unset(_cargo_c_find_args)\n");
     }
 
-    fn shared_target(&self, out: &mut String, target: &str, shared: &SharedLibrary) {
+    fn shared_target(
+        &self,
+        out: &mut String,
+        target: &str,
+        shared: &SharedLibrary,
+        plan: &LookupPlan,
+    ) {
         let _ = writeln!(out, "if(NOT TARGET {target})");
         let _ = writeln!(out, "  add_library({target} SHARED IMPORTED)");
         let _ = writeln!(out, "  set_target_properties({target} PROPERTIES");
@@ -595,7 +703,7 @@ endif()
                 );
             }
         }
-        self.link_libraries_property(out, &[], false);
+        self.link_libraries_property(out, &[], false, plan);
         let _ = writeln!(out, "  )");
         let _ = writeln!(out, "endif()");
     }
@@ -604,17 +712,23 @@ endif()
     /// pkg-config dependencies (the private ones for the static library
     /// only), then the deployed dynamic stdlib, which lies in libdir even when
     /// the library itself is in an `install_subdir`.
-    fn link_libraries_property(&self, out: &mut String, natives: &[String], is_static: bool) {
+    fn link_libraries_property(
+        &self,
+        out: &mut String,
+        natives: &[String],
+        is_static: bool,
+        plan: &LookupPlan,
+    ) {
         let mut items: Vec<String> = natives.iter().map(|l| escape(l)).collect();
         if is_static {
-            if self.needs_all_modules() {
+            if plan.static_requires {
                 items.push(self.lookup_name("static_requires"));
             }
         } else {
-            if !self.shared_modules().is_empty() {
+            if !plan.shared_public.is_empty() {
                 items.push(format!("PkgConfig::{}", self.lookup_name("requires")));
             }
-            if self.shared_private_compile() {
+            if plan.private_compile.is_some() {
                 items.push(self.lookup_name("private_compile"));
             }
         }
@@ -626,7 +740,13 @@ endif()
         }
     }
 
-    fn static_target(&self, out: &mut String, target: &str, static_lib: &StaticLibrary) {
+    fn static_target(
+        &self,
+        out: &mut String,
+        target: &str,
+        static_lib: &StaticLibrary,
+        plan: &LookupPlan,
+    ) {
         let _ = writeln!(out, "if(NOT TARGET {target})");
         let _ = writeln!(out, "  add_library({target} STATIC IMPORTED)");
         let _ = writeln!(out, "  set_target_properties({target} PROPERTIES");
@@ -637,7 +757,7 @@ endif()
             self.path(&self.library_dir.join(&static_lib.file))
         );
         let _ = writeln!(out, "    IMPORTED_LINK_INTERFACE_LANGUAGES \"C\"");
-        self.link_libraries_property(out, &static_lib.link_libraries, true);
+        self.link_libraries_property(out, &static_lib.link_libraries, true, plan);
         let _ = writeln!(out, "  )");
         let _ = writeln!(out, "endif()");
     }
@@ -655,17 +775,18 @@ endif()
         );
         out.push_str(&self.prefix_line());
         out.push('\n');
-        self.requires_lines(&mut out);
+        let plan = LookupPlan::new(self);
+        self.requires_lines(&mut out, &plan);
 
         let target = self.target_name();
         match (&self.shared, &self.static_lib) {
             (Some(shared), Some(static_lib)) => {
-                self.shared_target(&mut out, &target, shared);
+                self.shared_target(&mut out, &target, shared, &plan);
                 out.push('\n');
-                self.static_target(&mut out, &format!("{target}-static"), static_lib);
+                self.static_target(&mut out, &format!("{target}-static"), static_lib, &plan);
             }
-            (Some(shared), None) => self.shared_target(&mut out, &target, shared),
-            (None, Some(static_lib)) => self.static_target(&mut out, &target, static_lib),
+            (Some(shared), None) => self.shared_target(&mut out, &target, shared, &plan),
+            (None, Some(static_lib)) => self.static_target(&mut out, &target, static_lib, &plan),
             (None, None) => {}
         }
 
@@ -721,7 +842,7 @@ endif()
         let _ = writeln!(out, "  set(PACKAGE_VERSION_COMPATIBLE TRUE)");
         let _ = writeln!(
             out,
-            "  if(\"${{PACKAGE_FIND_VERSION}}\" STREQUAL \"${{PACKAGE_VERSION}}\")"
+            "  if(\"${{PACKAGE_FIND_VERSION}}\" VERSION_EQUAL \"${{PACKAGE_VERSION}}\")"
         );
         let _ = writeln!(out, "    set(PACKAGE_VERSION_EXACT TRUE)");
         let _ = writeln!(out, "  endif()");
@@ -946,6 +1067,20 @@ mod test {
         assert!(c
             .render_config()
             .contains("INTERFACE_COMPILE_OPTIONS \"SHELL:-DFOO_NAME=\\\"a\\$b\\\" -DLIST=a\\;b\""));
+    }
+
+    #[test]
+    fn generator_expressions_are_rejected_as_literal_values() {
+        let mut c = config("/usr/lib");
+        c.compile_flags = Some("-DFOO=$<1:2>".into());
+        let error = c.validate().unwrap_err();
+        assert!(error.contains("pkg_config.cflags"), "{error}");
+        assert!(error.contains("generator expressions"), "{error}");
+
+        let mut c = config("/usr/lib");
+        c.prefix = "/tmp/$<1:2>".into();
+        let error = c.validate().unwrap_err();
+        assert!(error.contains("prefix"), "{error}");
     }
 
     #[test]
@@ -1190,8 +1325,8 @@ mod test {
         // no enabled language) must compare as empty, not as its own name.
         assert!(version.contains("if(NOT \"${PACKAGE_FIND_VERSION_RANGE}\" STREQUAL \"\")"));
         assert!(version.contains("elseif(\"${PACKAGE_FIND_VERSION}\" STREQUAL \"\")"));
-        assert!(version.contains("if(\"${PACKAGE_FIND_VERSION}\" STREQUAL \"${PACKAGE_VERSION}\")"));
-        assert!(!version.contains("VERSION_EQUAL PACKAGE_VERSION"));
+        assert!(version
+            .contains("if(\"${PACKAGE_FIND_VERSION}\" VERSION_EQUAL \"${PACKAGE_VERSION}\")"));
         assert!(version.contains("elseif(\"${PACKAGE_FIND_VERSION_MAJOR}\" STREQUAL \"1\")"));
         assert!(version.contains(
             "if(NOT \"${CMAKE_SIZEOF_VOID_P}\" STREQUAL \"\" AND NOT \"${CMAKE_SIZEOF_VOID_P}\" STREQUAL \"8\")"
