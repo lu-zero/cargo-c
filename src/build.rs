@@ -641,16 +641,38 @@ fn resolve_library_config(
     let mut plugin = false;
 
     if let Some(library) = library {
-        if let Some(override_name) = library.get("name").and_then(|v| v.as_str()) {
+        let library = library
+            .as_table()
+            .context("`package.metadata.capi.library` must be a table")?;
+        let string = |key: &str| {
+            library
+                .get(key)
+                .map(|value| {
+                    value.as_str().with_context(|| {
+                        format!("`package.metadata.capi.library.{key}` must be a string")
+                    })
+                })
+                .transpose()
+        };
+        let boolean = |key: &str| {
+            library
+                .get(key)
+                .map(|value| {
+                    value.as_bool().with_context(|| {
+                        format!("`package.metadata.capi.library.{key}` must be a boolean")
+                    })
+                })
+                .transpose()
+        };
+        if let Some(override_name) = string("name")? {
             lib_name = String::from(override_name);
         }
-        if let Some(override_version) = library.get("version").and_then(|v| v.as_str()) {
-            version = Version::parse(override_version)?;
+        if let Some(override_version) = string("version")? {
+            version = Version::parse(override_version)
+                .context("Invalid `package.metadata.capi.library.version`")?;
         }
-        if let Some(subdir) = library.get("install_subdir").and_then(|v| v.as_str()) {
-            install_subdir = Some(String::from(subdir));
-        }
-        let declared_versioning = library.get("versioning").and_then(|v| v.as_bool());
+        install_subdir = string("install_subdir")?.map(String::from);
+        let declared_versioning = boolean("versioning")?;
         versioning = declared_versioning.unwrap_or(true);
         versioning_explicitly_true = declared_versioning == Some(true);
 
@@ -666,36 +688,33 @@ fn resolve_library_config(
             });
         }
 
-        import_library = library
-            .get("import_library")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        import_library = boolean("import_library")?.unwrap_or(true);
+        plugin = boolean("plugin")?.unwrap_or(false);
 
-        plugin = library
-            .get("plugin")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        if let Some(args) = library.get("rustflags").and_then(|v| v.as_str()) {
+        if let Some(args) = string("rustflags")? {
             rustflags.extend(make_rustflags_args(args));
         }
 
-        if let Some(args) = library.get("target").and_then(|v| v.as_table()) {
-            let args = args
-                .iter()
-                .filter_map(|(p, v)| {
-                    if Platform::from_str(p)
-                        .ok()
-                        .is_some_and(|p| p.matches(name, &rustc_target.cfg))
-                    {
-                        v.get("rustflags").and_then(|v| v.as_str())
-                    } else {
-                        None
+        if let Some(targets) = library.get("target") {
+            let targets = targets
+                .as_table()
+                .context("`package.metadata.capi.library.target` must be a table")?;
+            for (key, settings) in targets {
+                let platform = Platform::from_str(key).with_context(|| {
+                    format!("Invalid `package.metadata.capi.library.target.{key}`")
+                })?;
+                let settings = settings.as_table().with_context(|| {
+                    format!("`package.metadata.capi.library.target.{key}` must be a table")
+                })?;
+                if let Some(flags) = settings.get("rustflags") {
+                    let flags = flags.as_str().with_context(|| {
+                        format!("`package.metadata.capi.library.target.{key}.rustflags` must be a string")
+                    })?;
+                    if platform.matches(name, &rustc_target.cfg) {
+                        rustflags.extend(make_rustflags_args(flags));
                     }
-                })
-                .flat_map(make_rustflags_args);
-
-            rustflags.extend(args)
+                }
+            }
         }
     }
 
@@ -2861,6 +2880,63 @@ mod tests {
         assert!(resolve_cmake_config(None, &pkg_config, &library)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn library_flags_keep_base_then_matching_target_order() {
+        let capi = toml::from_str::<toml::Value>(
+            r#"[library]
+rustflags = "-C opt-level=1"
+[library.target.foo]
+rustflags = "-C debuginfo=1"
+[library.target.bar]
+rustflags = "-C opt-level=3"
+"#,
+        )
+        .unwrap();
+        let library = resolve_library_config(
+            "foo",
+            &Version::new(1, 2, 3),
+            &test_rustc_target(),
+            Some(&capi),
+        )
+        .unwrap();
+        assert_eq!(
+            library.rustflags,
+            ["-C", "opt-level=1", "-C", "debuginfo=1"]
+        );
+    }
+
+    #[test]
+    fn malformed_library_settings_report_the_field() {
+        for (input, field) in [
+            ("library = false", "library"),
+            ("library.name = 42", "library.name"),
+            ("library.version = 1", "library.version"),
+            ("library.install_subdir = 1", "library.install_subdir"),
+            ("library.versioning = 'false'", "library.versioning"),
+            ("library.plugin = 1", "library.plugin"),
+            ("library.import_library = 0", "library.import_library"),
+            ("library.rustflags = true", "library.rustflags"),
+            ("library.target = true", "library.target"),
+            ("library.target.foo = true", "library.target.foo"),
+            (
+                "library.target.foo.rustflags = 1",
+                "library.target.foo.rustflags",
+            ),
+            ("library.version = 'oops'", "library.version"),
+            ("library.target.'cfg(' = {}", "library.target.cfg("),
+        ] {
+            let capi: toml::Value = toml::from_str(input).unwrap();
+            let error = resolve_library_config(
+                "foo",
+                &Version::new(1, 2, 3),
+                &test_rustc_target(),
+                Some(&capi),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(field), "{input}: {error}");
+        }
     }
 
     #[test]
