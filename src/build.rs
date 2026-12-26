@@ -250,10 +250,15 @@ fn write_implib<W: std::io::Write + std::io::Seek>(
     Ok(w)
 }
 
+const CACHE_FORMAT: u32 = 1;
+
 /// State of the cargo-c cache file for one package, resolved before compiling.
 #[derive(Debug)]
 enum CacheState {
-    Valid { static_libs: String },
+    Valid {
+        static_libs: String,
+        out_dir: Option<PathBuf>,
+    },
     Stale,
 }
 
@@ -266,6 +271,8 @@ struct FingerPrint {
     /// Generated files that must exist for a cached build to be installable.
     auxiliary_outputs: Vec<PathBuf>,
     static_libs: String,
+    /// Build-script output directory captured for this build, if any.
+    out_dir: Option<PathBuf>,
     hasher: DefaultHasher,
 }
 
@@ -273,6 +280,11 @@ struct FingerPrint {
 struct Cache {
     hash: String,
     static_libs: String,
+    #[serde(default)]
+    format: u32,
+    /// Relative to `root_output` when possible, absolute otherwise.
+    #[serde(default)]
+    out_dir: Option<PathBuf>,
 }
 
 impl FingerPrint {
@@ -300,6 +312,12 @@ impl FingerPrint {
             auxiliary_outputs
                 .push(root_output.join(crate::gen::cmake::version_file_name(&cmake.name)));
         }
+        // BuildTargets declares these on Windows even when generation and
+        // installation are disabled. Hash them only when they must exist.
+        if build_targets.shared_lib.is_some() && capi_config.library.import_library {
+            auxiliary_outputs.extend(build_targets.def.iter().cloned());
+            auxiliary_outputs.extend(build_targets.impl_lib.iter().cloned());
+        }
 
         Self {
             id: id.to_owned(),
@@ -308,6 +326,7 @@ impl FingerPrint {
             install_paths: install_paths.clone(),
             auxiliary_outputs,
             static_libs: String::new(),
+            out_dir: None,
             hasher,
         }
     }
@@ -357,18 +376,35 @@ impl FingerPrint {
     /// Resolve the on-disk cache into an explicit state before compilation.
     fn state(&self) -> CacheState {
         match (self.load_previous(), self.hash()) {
-            (Ok(prev), Ok(Some(current))) if prev.hash == current => CacheState::Valid {
-                static_libs: prev.static_libs,
-            },
+            (Ok(prev), Ok(Some(current)))
+                if prev.hash == current && prev.format == CACHE_FORMAT =>
+            {
+                let out_dir = prev.out_dir.map(|path| self.root_output.join(path));
+                if out_dir.as_ref().is_some_and(|path| !path.is_dir()) {
+                    CacheState::Stale
+                } else {
+                    CacheState::Valid {
+                        static_libs: prev.static_libs,
+                        out_dir,
+                    }
+                }
+            }
             _ => CacheState::Stale,
         }
     }
 
     fn store(&self) -> anyhow::Result<()> {
         if let Some(hash) = self.hash()? {
+            let out_dir = self.out_dir.as_ref().map(|path| {
+                path.strip_prefix(&self.root_output)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| path.clone())
+            });
             let cache = Cache {
                 hash,
                 static_libs: self.static_libs.to_owned(),
+                format: CACHE_FORMAT,
+                out_dir,
             };
             let buf = toml::to_string(&cache)?;
             write(self.path(), buf)?;
@@ -1142,7 +1178,7 @@ impl BuildOutputs {
             })
         } else {
             match cache_state {
-                CacheState::Valid { static_libs } => Ok(PackageFreshness::Reused {
+                CacheState::Valid { static_libs, .. } => Ok(PackageFreshness::Reused {
                     static_libs: static_libs.clone(),
                 }),
                 CacheState::Stale => anyhow::bail!(
@@ -1167,14 +1203,17 @@ enum CompileOutcome {
 struct Exec {
     rebuilt: Mutex<HashSet<PackageId>>,
     link_line: Mutex<HashMap<PackageId, String>>,
+    out_dirs: Mutex<HashMap<PackageId, PathBuf>>,
 }
 
 impl Exec {
     fn outputs(&self, out_dirs: HashMap<PackageId, PathBuf>) -> BuildOutputs {
+        let mut captured_out_dirs = self.out_dirs.lock().unwrap().clone();
+        captured_out_dirs.extend(out_dirs);
         BuildOutputs {
             rebuilt: self.rebuilt.lock().unwrap().clone(),
             link_line: self.link_line.lock().unwrap().clone(),
-            out_dirs,
+            out_dirs: captured_out_dirs,
         }
     }
 }
@@ -1195,6 +1234,16 @@ impl Executor for Exec {
     ) -> (ExecStats, CargoResult<()>) {
         if mode == CompileMode::Build && target.is_lib() {
             self.rebuilt.lock().unwrap().insert(id);
+            if let Some(out_dir) = cmd
+                .get_envs()
+                .get("OUT_DIR")
+                .and_then(|value| value.as_ref())
+            {
+                self.out_dirs
+                    .lock()
+                    .unwrap()
+                    .insert(id, PathBuf::from(out_dir));
+            }
         }
         let (stats, result) = cmd.exec_with_streaming(
             on_stdout_line,
@@ -1718,6 +1767,7 @@ impl CPackage {
         out_dir: Option<&Path>,
     ) -> anyhow::Result<()> {
         self.finger_print.static_libs = static_libs;
+        self.finger_print.out_dir = out_dir.map(Path::to_path_buf);
         self.dynamic_stdlib.clone_from(&dynamic_stdlib.library);
         self.dynamic_stdlib_dll.clone_from(&dynamic_stdlib.dll);
         self.dynamic_stdlib_pdb.clone_from(&dynamic_stdlib.pdb);
@@ -1929,10 +1979,10 @@ pub fn cbuild(
     let empty_stdlib = StdlibArtifacts::default();
 
     for (cpkg, cache_state) in members.iter_mut().zip(&cache_states) {
-        let out_dir = outputs
-            .out_dirs
-            .get(&cpkg.finger_print.id)
-            .map(|p| p.as_path());
+        let cached_out_dir = match cache_state {
+            CacheState::Valid { out_dir, .. } => out_dir.as_deref(),
+            CacheState::Stale => None,
+        };
         let freshness = outputs.for_package(
             &cpkg.finger_print.id,
             cache_state,
@@ -1940,6 +1990,11 @@ pub fn cbuild(
             &rustc_target,
         )?;
         let rebuilt = freshness.rebuilt();
+        let out_dir = outputs
+            .out_dirs
+            .get(&cpkg.finger_print.id)
+            .map(|p| p.as_path())
+            .or(if rebuilt { None } else { cached_out_dir });
         let pkg_config_static_libs = freshness.pkg_config_static_libs();
 
         let deployed_stdlib = if dynamic.enabled_for(&cpkg.finger_print.id) && library_types.cdylib
@@ -2353,6 +2408,7 @@ mod tests {
                 &fresh_id,
                 &CacheState::Valid {
                     static_libs: " -lc -lm".into(),
+                    out_dir: None,
                 },
                 test_library_types(),
                 &rustc_target,
@@ -2467,8 +2523,29 @@ mod tests {
         fp.store().unwrap();
         assert!(matches!(
             fp.state(),
-            CacheState::Valid { static_libs } if static_libs == "-lc"
+            CacheState::Valid { static_libs, .. } if static_libs == "-lc"
         ));
+        let next_invocation =
+            FingerPrint::new(&id, &dir, &build_targets, &install_paths, &capi_config);
+        assert!(matches!(
+            next_invocation.state(),
+            CacheState::Valid { out_dir: None, .. }
+        ));
+
+        let out_dir = dir.join("build/foo/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        fp.out_dir = Some(out_dir.clone());
+        fp.store().unwrap();
+        let next_invocation =
+            FingerPrint::new(&id, &dir, &build_targets, &install_paths, &capi_config);
+        assert!(matches!(
+            next_invocation.state(),
+            CacheState::Valid { out_dir: cached, .. }
+                if cached.as_deref() == Some(out_dir.as_path())
+        ));
+        std::fs::remove_dir_all(&out_dir).unwrap();
+        assert!(matches!(next_invocation.state(), CacheState::Stale));
+        std::fs::create_dir_all(&out_dir).unwrap();
 
         for file in &auxiliary_files {
             let path = dir.join(file);
@@ -2478,20 +2555,236 @@ mod tests {
             assert!(
                 matches!(
                     fp.state(),
-                    CacheState::Valid { static_libs } if static_libs == "-lc"
+                    CacheState::Valid { static_libs, .. } if static_libs == "-lc"
                 ),
                 "{file}"
             );
         }
 
-        std::fs::write(fp.path(), "hash = \"0\"\nstatic_libs = \"-lc\"\n").unwrap();
-        assert!(matches!(fp.state(), CacheState::Stale));
+        std::fs::write(
+            fp.path(),
+            "hash = \"0\"\nstatic_libs = \"-lc\"\nformat = 1\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(fp.state(), CacheState::Stale),
+            "a current-format cache with the wrong hash must be stale"
+        );
+
+        let current_hash = fp.hash().unwrap().unwrap();
+        std::fs::write(
+            fp.path(),
+            format!("hash = \"{current_hash}\"\nstatic_libs = \"-lc\"\n"),
+        )
+        .unwrap();
+        assert!(
+            matches!(fp.state(), CacheState::Stale),
+            "an old cache format must be rebuilt once even when its hash matches"
+        );
 
         fp.store().unwrap();
+        assert!(matches!(fp.state(), CacheState::Valid { .. }));
+        fp.out_dir = None;
+        fp.store().unwrap();
+        let next_invocation =
+            FingerPrint::new(&id, &dir, &build_targets, &install_paths, &capi_config);
+        assert!(matches!(
+            next_invocation.state(),
+            CacheState::Valid { out_dir: None, .. }
+        ));
+
         std::fs::remove_file(&static_lib).unwrap();
         assert!(matches!(fp.state(), CacheState::Stale));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn fingerprint_config(import_library: bool) -> CApiConfig {
+        CApiConfig {
+            header: HeaderCApiConfig {
+                name: "foo".into(),
+                subdirectory: "foo".into(),
+                generation: true,
+                enabled: true,
+                emit_version_constants: true,
+            },
+            pkg_config: PkgConfigCApiConfig {
+                name: "foo".into(),
+                filename: "foo".into(),
+                description: String::new(),
+                version: "0.1.0".into(),
+                requires: None,
+                requires_private: None,
+                cflags: None,
+                strip_include_path_components: 0,
+            },
+            library: LibraryCApiConfig {
+                name: "foo".into(),
+                import_library,
+                ..make_test_library_config("0.1.0")
+            },
+            install: InstallCApiConfig::default(),
+            cmake: None,
+        }
+    }
+
+    fn windows_fingerprint(
+        dir: &Path,
+        triple: &str,
+        library_types: LibraryTypes,
+        import_library: bool,
+    ) -> FingerPrint {
+        let rustc_target = target::Target::new(Some(triple), false).unwrap();
+        let capi_config = fingerprint_config(import_library);
+        let build_targets = BuildTargets::new(
+            "foo",
+            &rustc_target,
+            dir,
+            library_types,
+            &capi_config,
+            false,
+        )
+        .unwrap();
+        let install_paths = InstallPaths {
+            subdir_name: "foo".into(),
+            destdir: None,
+            prefix: "/usr".into(),
+            libdir: "/usr/lib".into(),
+            includedir: "/usr/include".into(),
+            datadir: "/usr/share".into(),
+            bindir: "/usr/bin".into(),
+            pkgconfigdir: "/usr/lib/pkgconfig".into(),
+        };
+        FingerPrint::new(
+            &test_package_id("foo"),
+            dir,
+            &build_targets,
+            &install_paths,
+            &capi_config,
+        )
+    }
+
+    fn write_fingerprint_files(dir: &Path, files: &[&str]) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        for file in files {
+            std::fs::write(dir.join(file), b"contents").unwrap();
+        }
+    }
+
+    #[test]
+    fn fingerprint_tracks_generated_windows_import_outputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "cargo-c-fingerprint-generated-{}",
+            std::process::id()
+        ));
+        write_fingerprint_files(
+            &dir,
+            &[
+                "foo.dll",
+                "foo.lib",
+                "foo.h",
+                "foo.pc",
+                "foo-uninstalled.pc",
+            ],
+        );
+        let fp = windows_fingerprint(&dir, "x86_64-pc-windows-msvc", test_library_types(), true);
+
+        fp.store().unwrap();
+        assert!(
+            matches!(fp.state(), CacheState::Stale),
+            "missing .def and import library must invalidate the cache"
+        );
+
+        for file in ["foo.def", "foo.dll.lib"] {
+            std::fs::write(dir.join(file), b"contents").unwrap();
+        }
+        fp.store().unwrap();
+        assert!(matches!(fp.state(), CacheState::Valid { .. }));
+
+        std::fs::remove_file(dir.join("foo.dll.lib")).unwrap();
+        assert!(
+            matches!(fp.state(), CacheState::Stale),
+            "removing the import library must invalidate the cache"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_ignores_ungenerated_windows_import_outputs() {
+        let both = test_library_types();
+        let static_only = LibraryTypes {
+            staticlib: true,
+            cdylib: false,
+            rlib: false,
+        };
+        let shared_only = LibraryTypes {
+            staticlib: false,
+            cdylib: true,
+            rlib: false,
+        };
+        let cases: &[(&str, &str, LibraryTypes, bool, &[&str])] = &[
+            (
+                "static-only",
+                "x86_64-pc-windows-msvc",
+                static_only,
+                true,
+                &["foo.lib", "foo.h", "foo.pc", "foo-uninstalled.pc"],
+            ),
+            (
+                "import-disabled-msvc",
+                "x86_64-pc-windows-msvc",
+                shared_only,
+                false,
+                &["foo.dll", "foo.h", "foo.pc", "foo-uninstalled.pc"],
+            ),
+            (
+                "import-disabled-gnu",
+                "x86_64-pc-windows-gnu",
+                shared_only,
+                false,
+                &[
+                    "foo.dll",
+                    "foo.def",
+                    "foo.h",
+                    "foo.pc",
+                    "foo-uninstalled.pc",
+                ],
+            ),
+            (
+                "shared-msvc",
+                "x86_64-pc-windows-msvc",
+                both,
+                true,
+                &[
+                    "foo.dll",
+                    "foo.lib",
+                    "foo.def",
+                    "foo.dll.lib",
+                    "foo.h",
+                    "foo.pc",
+                    "foo-uninstalled.pc",
+                ],
+            ),
+        ];
+
+        for (name, triple, library_types, import_library, files) in cases {
+            let dir = std::env::temp_dir()
+                .join(format!("cargo-c-fingerprint-{name}-{}", std::process::id()));
+            write_fingerprint_files(&dir, files);
+            let fp = windows_fingerprint(&dir, triple, *library_types, *import_library);
+            fp.store().unwrap();
+            assert!(fp.hash().unwrap().is_some(), "{name}");
+            assert!(matches!(fp.state(), CacheState::Valid { .. }), "{name}");
+
+            let next_invocation =
+                windows_fingerprint(&dir, triple, *library_types, *import_library);
+            assert!(
+                matches!(next_invocation.state(), CacheState::Valid { .. }),
+                "{name}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
