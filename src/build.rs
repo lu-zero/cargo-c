@@ -793,6 +793,7 @@ fn resolve_library_config(
     let mut version = default_version.clone();
     let mut install_subdir = None;
     let mut versioning = true;
+    let mut versioning_explicitly_true = false;
     let mut version_suffix_components = None;
     let mut import_library = true;
     let mut rustflags = Vec::new();
@@ -808,10 +809,9 @@ fn resolve_library_config(
         if let Some(subdir) = library.get("install_subdir").and_then(|v| v.as_str()) {
             install_subdir = Some(String::from(subdir));
         }
-        versioning = library
-            .get("versioning")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let declared_versioning = library.get("versioning").and_then(|v| v.as_bool());
+        versioning = declared_versioning.unwrap_or(true);
+        versioning_explicitly_true = declared_versioning == Some(true);
 
         if let Some(value) = library.get("version_suffix_components") {
             let value = value.as_integer().with_context(|| {
@@ -862,10 +862,7 @@ fn resolve_library_config(
         versioning = false;
     }
 
-    let versioning_explicitly_true = library
-        .and_then(|l| l.get("versioning"))
-        .and_then(|v| v.as_bool())
-        == Some(true);
+    // Validate against the declared value captured before target/plugin forcing.
     validate_plugin_mode(
         plugin,
         install_subdir.as_deref(),
@@ -888,9 +885,18 @@ fn resolve_library_config(
     })
 }
 
+struct ParsedHeaderConfig {
+    header: HeaderCApiConfig,
+    enabled_explicit: bool,
+}
+
 /// Parse header defaults and overrides without applying plugin policy.
-fn parse_header_config(name: &str, capi: Option<&toml::Value>) -> anyhow::Result<HeaderCApiConfig> {
+fn parse_header_config(
+    name: &str,
+    capi: Option<&toml::Value>,
+) -> anyhow::Result<ParsedHeaderConfig> {
     let header = capi.and_then(|v| v.get("header"));
+    let enabled_explicit = header.and_then(|h| h.get("enabled")).is_some();
 
     let subdirectory = header
         .as_ref()
@@ -943,20 +949,15 @@ fn parse_header_config(name: &str, capi: Option<&toml::Value>) -> anyhow::Result
         }
     };
 
-    Ok(config)
+    Ok(ParsedHeaderConfig {
+        header: config,
+        enabled_explicit,
+    })
 }
 
 /// Apply plugin module policy to an already parsed header configuration.
-fn apply_plugin_header_policy(
-    config: &mut HeaderCApiConfig,
-    capi: Option<&toml::Value>,
-    plugin: bool,
-) {
-    let header_enabled_explicit = capi
-        .and_then(|v| v.get("header"))
-        .and_then(|h| h.get("enabled"))
-        .is_some();
-    if plugin && !header_enabled_explicit {
+fn apply_plugin_header_policy(config: &mut HeaderCApiConfig, enabled_explicit: bool, plugin: bool) {
+    if plugin && !enabled_explicit {
         config.enabled = false;
     }
 }
@@ -1211,10 +1212,13 @@ fn load_manifest_capi_config(
     }
 
     // Keep the historical error precedence: header, pkg-config, library, then install.
-    let mut header = parse_header_config(name, capi)?;
+    let ParsedHeaderConfig {
+        mut header,
+        enabled_explicit,
+    } = parse_header_config(name, capi)?;
     let pkg_config = resolve_pkg_config_config(name, pkg, capi)?;
     let library = resolve_library_config(name, pkg.version(), rustc_target, capi)?;
-    apply_plugin_header_policy(&mut header, capi, library.plugin);
+    apply_plugin_header_policy(&mut header, enabled_explicit, library.plugin);
     let install = resolve_install_config(name, &header, capi)?;
 
     let cmake = resolve_cmake_config(capi.and_then(|v| v.get("cmake")), &pkg_config, &library)?;
@@ -2745,8 +2749,11 @@ mod tests {
         };
         let version = Version::parse("1.2.3").unwrap();
         let resolve_header = |capi: &toml::Value, plugin: bool| {
-            let mut header = parse_header_config("foo", Some(capi)).unwrap();
-            apply_plugin_header_policy(&mut header, Some(capi), plugin);
+            let ParsedHeaderConfig {
+                mut header,
+                enabled_explicit,
+            } = parse_header_config("foo", Some(capi)).unwrap();
+            apply_plugin_header_policy(&mut header, enabled_explicit, plugin);
             header
         };
 
@@ -2843,6 +2850,19 @@ plugin = true
         .unwrap();
         assert!(!library.versioning);
         assert!(library.import_library);
+
+        let plugin = toml::from_str::<toml::Value>(
+            "[library]\nplugin = true\ninstall_subdir = \"security\"\nversioning = true\n",
+        )
+        .unwrap();
+        let error = resolve_library_config(
+            "foo",
+            &Version::parse("1.2.3").unwrap(),
+            &target,
+            Some(&plugin),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot be combined"));
     }
 
     #[test]
