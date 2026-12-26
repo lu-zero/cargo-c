@@ -382,7 +382,7 @@ pub(crate) enum InstallLayout {
 }
 
 impl InstallLayout {
-    fn from_capi_config(capi_config: &CApiConfig) -> Self {
+    pub(crate) fn from_capi_config(capi_config: &CApiConfig) -> Self {
         if capi_config.library.install_subdir.is_some() {
             Self::Subdir
         } else {
@@ -463,11 +463,7 @@ pub fn cinstall(ws: &Workspace, packages: &[CPackage]) -> anyhow::Result<()> {
             }
         }
 
-        if let Some(cmake) = capi_config
-            .cmake
-            .as_ref()
-            .filter(|_| !capi_config.library.plugin)
-        {
+        if let Some(cmake) = capi_config.enabled_cmake_config() {
             ws.gctx()
                 .shell()
                 .status("Installing", "CMake package files")?;

@@ -25,7 +25,7 @@ use semver::Version;
 
 use crate::build_targets::BuildTargets;
 use crate::cmake_config_gen::{CMakeConfig, SharedLibrary, StaticLibrary};
-use crate::install::InstallPaths;
+use crate::install::{InstallLayout, InstallPaths};
 use crate::pkg_config_gen::PkgConfig;
 use crate::target;
 
@@ -207,7 +207,7 @@ fn cmake_config(
         _ => None,
     });
 
-    Ok(CMakeConfig {
+    let config = CMakeConfig {
         name: cmake.name.clone(),
         namespace: cmake.namespace.clone(),
         target: cmake.target.clone(),
@@ -215,10 +215,9 @@ fn cmake_config(
         prefix: paths.prefix.clone(),
         libdir: paths.libdir.clone(),
         // A DLL with an install_subdir is installed beside its import library.
-        bindir: if capi_config.library.install_subdir.is_some() {
-            library_dir.clone()
-        } else {
-            paths.bindir.clone()
+        bindir: match InstallLayout::from_capi_config(capi_config) {
+            InstallLayout::Subdir => library_dir.clone(),
+            InstallLayout::Standard => paths.bindir.clone(),
         },
         library_dir,
         stdlib: stdlib
@@ -251,7 +250,9 @@ fn cmake_config(
         shared,
         static_lib,
         pointer_width,
-    })
+    };
+    config.validate().map_err(|error| anyhow::anyhow!(error))?;
+    Ok(config)
 }
 
 fn build_cmake_files(
@@ -528,6 +529,13 @@ pub struct CApiConfig {
     pub library: LibraryCApiConfig,
     pub install: InstallCApiConfig,
     pub cmake: Option<CMakeCApiConfig>,
+}
+
+impl CApiConfig {
+    /// The CMake package to emit, or `None` when disabled or building a plugin.
+    pub(crate) fn enabled_cmake_config(&self) -> Option<&CMakeCApiConfig> {
+        self.cmake.as_ref().filter(|_| !self.library.plugin)
+    }
 }
 
 /// `[package.metadata.capi.cmake]`: the package and target names of the
@@ -2070,11 +2078,7 @@ pub fn cbuild(
 
             build_pc_files(ws, &capi_config.pkg_config.filename, &root_output, &pc)?;
 
-            if let Some(cmake) = capi_config
-                .cmake
-                .as_ref()
-                .filter(|_| !capi_config.library.plugin)
-            {
+            if let Some(cmake) = capi_config.enabled_cmake_config() {
                 let cmake = cmake_config(
                     cmake,
                     capi_config,

@@ -90,15 +90,20 @@ carrying the native libraries it needs. The targets carry the include path and
 uses, with `${prefix}`, `${exec_prefix}`, `${libdir}` and `${includedir}`
 resolved to the installed paths) as their interface, and a Rust standard library
 deployed with `-C prefer-dynamic` as a link dependency. The `${...}` expansion
-in `pkg_config.cflags` is textual; quote a reference when its installed path may
-contain whitespace. Dependency flags also remain subject to FindPkgConfig's own
+in `pkg_config.cflags` is textual and does not add quoting; quote a reference
+when its installed path may contain whitespace. Literal CMake generator
+expressions (`$<...>`) are rejected in configuration values and install paths
+because CMake would otherwise evaluate them in consumer properties. Dependency
+flags also remain subject to FindPkgConfig's own
 escaping limits. The modules of
 `pkg_config.requires` are found through CMake's `FindPkgConfig`: the shared
 target links them and takes the compile requirements of `requires_private`,
 with public and private compile requirements looked up separately so public
 options are not repeated. The static target links every declared module with
-its `--static` metadata (`requires_private` included). A missing module fails a `REQUIRED` lookup and
-makes an optional one report the package not found. Paths are relative to the
+its `--static` metadata (`requires_private` included). Requirement operators
+are `=`, `!=`, `<`, `>`, `<=` and `>=`; use `=`, not `==`. A missing module
+fails a `REQUIRED` lookup and makes an optional one report the package not
+found. Paths are relative to the
 installed configuration file when they lie under the prefix. This permits
 relocation where the platform's linker metadata also permits it; Mach-O dylibs
 retain absolute install names, so moving them also requires updating those
@@ -106,9 +111,9 @@ names. Generated configs use `SHELL:` compile-option groups and require CMake
 3.15 or newer. On Windows, a shared target is generated only when an import
 library is available. The version file accepts a request for the same major
 version (the same minor version below 1.0) that is not newer than the installed
-one, and refuses a consumer with a different pointer width. `EXACT` requires
-string equality, so `0.1 EXACT` does not accept `0.1.0`. CMake version ranges
-are rejected explicitly rather than partially honored.
+one, and refuses a consumer with a different pointer width. `EXACT` uses
+CMake's numeric version comparison, so `0.1 EXACT` accepts `0.1.0`. CMake
+version ranges are rejected explicitly rather than partially honored.
 
 ## Library generation
 
