@@ -8,55 +8,66 @@ use crate::install::InstallPaths;
 use std::path::{Component, Path, PathBuf};
 
 fn canonicalize<P: AsRef<Path>>(path: P) -> String {
-    let mut stack = Vec::with_capacity(16);
-
-    struct Item<'a> {
-        separator: bool,
-        component: Component<'a>,
+    let path = path.as_ref();
+    if path.as_os_str().is_empty() {
+        return String::from("/");
     }
 
-    let mut separator = false;
-
-    for component in path.as_ref().components() {
+    let mut normal = PathBuf::new();
+    let mut first = true;
+    for component in path.components() {
         match component {
-            Component::RootDir => {
-                separator = true;
+            Component::CurDir => {
+                if first && !path.has_root() {
+                    normal.push(".");
+                }
             }
-            Component::Prefix(_) => stack.push(Item {
-                separator: false,
-                component,
-            }),
             Component::ParentDir => {
-                let _ = stack.pop();
+                // CurDir is a no-op, including when it precedes a parent.
+                while matches!(normal.components().next_back(), Some(Component::CurDir)) {
+                    normal.pop();
+                }
+
+                // A pkg-config variable is expanded after this lexical
+                // normalization, so its depth is unknown and must not be
+                // popped. Real path components retain the usual meaning.
+                let poppable = match normal.components().next_back() {
+                    Some(Component::Normal(name)) => {
+                        let name = name.to_string_lossy();
+                        !(name.starts_with("${") && name.ends_with('}'))
+                    }
+                    _ => false,
+                };
+                if poppable {
+                    normal.pop();
+                } else {
+                    let at_root = normal.has_root()
+                        && normal.components().all(|component| {
+                            matches!(component, Component::Prefix(_) | Component::RootDir)
+                        });
+                    if !at_root {
+                        normal.push("..");
+                    }
+                }
             }
-            Component::CurDir => stack.push(Item {
-                separator: false,
-                component,
-            }),
-            Component::Normal(_) => {
-                stack.push(Item {
-                    separator,
-                    component,
-                });
-                separator = true;
-            }
+            _ => normal.push(component),
         }
+        first = false;
     }
 
-    if stack.is_empty() {
-        String::from("/")
-    } else {
-        let mut buf = String::with_capacity(64);
-
-        for item in stack {
-            if item.separator {
-                buf.push('/');
-            }
-
-            buf.push_str(&item.component.as_os_str().to_string_lossy());
+    if normal.as_os_str().is_empty() {
+        if path.has_root() {
+            String::from("/")
+        } else {
+            String::from(".")
         }
-
-        buf
+    } else {
+        let rendered = normal.to_string_lossy();
+        if cfg!(windows) {
+            rendered.replace('\\', "/")
+        } else {
+            rendered.into_owned()
+        }
     }
 }
 
@@ -505,6 +516,23 @@ mod test {
             .contains("Cflags: \n"));
     }
 
+    #[test]
+    fn parent_install_subdir_keeps_the_pkg_config_libdir_root() {
+        let pkg = PkgConfig::new("foo", &sample_capi_config(Some("../other")));
+        let rendered = pkg.render();
+        assert!(
+            rendered.contains("Libs: -L${libdir}/../other -lfoo\n"),
+            "unexpected .pc contents:\n{rendered}"
+        );
+        assert!(!rendered.contains("-L/other"), "{rendered}");
+
+        let absolute = PkgConfig::new("foo", &sample_capi_config(Some("/opt/lib")));
+        assert!(
+            absolute.render().contains("Libs: -L/opt/lib -lfoo\n"),
+            "absolute install_subdir must keep replacing the logical root"
+        );
+    }
+
     mod test_canonicalize {
         use super::canonicalize;
 
@@ -583,6 +611,29 @@ mod test {
             let path = "/a/b/./c/../d//e/./../f";
             let result = canonicalize(path);
             assert_eq!(result, "/a/b/d/f");
+        }
+
+        #[test]
+        fn parent_components_preserve_variable_roots_and_relative_paths() {
+            for (path, expected) in [
+                ("${libdir}/../other", "${libdir}/../other"),
+                ("${libdir}/../../other", "${libdir}/../../other"),
+                ("${libdir}/..", "${libdir}/.."),
+                ("${libdir}/foo/../../other", "${libdir}/../other"),
+                ("../other", "../other"),
+                ("a/../b", "b"),
+                ("a/..", "."),
+                ("/../other", "/other"),
+                ("${libdir}/foo/../bar", "${libdir}/bar"),
+            ] {
+                assert_eq!(canonicalize(path), expected, "{path}");
+            }
+        }
+
+        #[test]
+        fn leading_current_directory_does_not_join_the_next_component() {
+            assert_eq!(canonicalize("./out"), "./out");
+            assert_eq!(canonicalize("./../out"), "../out");
         }
 
         #[cfg(windows)]
