@@ -287,6 +287,15 @@ jobs:
           msystem: MSYS
           install: rust openssl-devel libopenssl pkgconf
 
+      - name: Apply temporary Cygwin libc backport
+        # Remove after a fixed libc 0.2 release (#573).
+        run: |
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<'EOF'
+          [patch.crates-io]
+          libc = { git = "https://github.com/lu-zero/libc", rev = "3eca47804c052b01774e13f9077942697888bece" }
+          EOF
+
       - name: Build
         run: |
           cargo build --verbose
