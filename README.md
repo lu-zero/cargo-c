@@ -83,6 +83,7 @@ If you plan to keep the bindings as a separate crate and do not need to autogene
 - [Plugin directory vs plugin module](docs/plugins.md)
 - [Header generation](docs/headers.md) — cbindgen and cheadergen
 - [Troubleshooting](docs/troubleshooting.md)
+- [Contributing](CONTRIBUTING.md) — building, testing, and project conventions
 
 ## Users
 
