@@ -265,6 +265,8 @@ jobs:
   cygwin-test:
     needs: rustfmt-clippy
     runs-on: windows-latest
+    # Best effort: x86_64-pc-cygwin is a Tier 3 target with no upstream host tools.
+    continue-on-error: true
 
     env:
       # rustc already passes --enable-auto-image-base early, and proc-macro
