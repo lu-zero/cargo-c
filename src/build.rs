@@ -618,6 +618,62 @@ fn make_rustflags_args(args: &str) -> impl Iterator<Item = String> + use<'_> {
         .map(str::to_string)
 }
 
+struct TomlSection<'a> {
+    path: String,
+    table: &'a toml::Table,
+}
+
+impl<'a> TomlSection<'a> {
+    fn new(value: &'a toml::Value, path: impl Into<String>) -> anyhow::Result<Self> {
+        let path = path.into();
+        let table = value
+            .as_table()
+            .with_context(|| format!("Value for `{path}` is not a table: {value:?}"))?;
+        Ok(Self { path, table })
+    }
+
+    fn str(&self, key: &str) -> anyhow::Result<Option<&'a str>> {
+        self.field(key, |value| value.as_str(), "string")
+    }
+
+    fn bool(&self, key: &str) -> anyhow::Result<Option<bool>> {
+        self.field(key, |value| value.as_bool(), "boolean")
+    }
+
+    fn section(&self, key: &str) -> anyhow::Result<Option<TomlSection<'a>>> {
+        self.table
+            .get(key)
+            .map(|value| Self::new(value, format!("{}.{key}", self.path)))
+            .transpose()
+    }
+
+    fn field<T>(
+        &self,
+        key: &str,
+        extract: impl FnOnce(&'a toml::Value) -> Option<T>,
+        kind: &str,
+    ) -> anyhow::Result<Option<T>> {
+        self.table
+            .get(key)
+            .map(|value| {
+                extract(value).with_context(|| {
+                    format!("Value for `{}.{key}` is not a {kind}: {value:?}", self.path)
+                })
+            })
+            .transpose()
+    }
+}
+
+fn parse_or_default<T: serde::de::DeserializeOwned>(
+    value: Option<&toml::Value>,
+    default: T,
+) -> anyhow::Result<T> {
+    match value {
+        Some(value) => Ok(value.clone().try_into()?),
+        None => Ok(default),
+    }
+}
+
 /// Resolve `[package.metadata.capi.library]` with explicit precedence:
 /// `plugin = true` (validated against the *declared* `versioning`) and
 /// `target.os == "android"` both force `versioning = false`; `plugin` also
@@ -640,43 +696,21 @@ fn resolve_library_config(
     let mut rustflags = Vec::new();
     let mut plugin = false;
 
-    if let Some(library) = library {
-        let library = library
-            .as_table()
-            .context("`package.metadata.capi.library` must be a table")?;
-        let string = |key: &str| {
-            library
-                .get(key)
-                .map(|value| {
-                    value.as_str().with_context(|| {
-                        format!("`package.metadata.capi.library.{key}` must be a string")
-                    })
-                })
-                .transpose()
-        };
-        let boolean = |key: &str| {
-            library
-                .get(key)
-                .map(|value| {
-                    value.as_bool().with_context(|| {
-                        format!("`package.metadata.capi.library.{key}` must be a boolean")
-                    })
-                })
-                .transpose()
-        };
-        if let Some(override_name) = string("name")? {
+    if let Some(value) = library {
+        let library = TomlSection::new(value, "package.metadata.capi.library")?;
+        if let Some(override_name) = library.str("name")? {
             lib_name = String::from(override_name);
         }
-        if let Some(override_version) = string("version")? {
+        if let Some(override_version) = library.str("version")? {
             version = Version::parse(override_version)
                 .context("Invalid `package.metadata.capi.library.version`")?;
         }
-        install_subdir = string("install_subdir")?.map(String::from);
-        let declared_versioning = boolean("versioning")?;
+        install_subdir = library.str("install_subdir")?.map(String::from);
+        let declared_versioning = library.bool("versioning")?;
         versioning = declared_versioning.unwrap_or(true);
         versioning_explicitly_true = declared_versioning == Some(true);
 
-        if let Some(value) = library.get("version_suffix_components") {
+        if let Some(value) = library.table.get("version_suffix_components") {
             let value = value.as_integer().with_context(|| {
                 format!("Value for `version_suffix_components` is not an integer: {value:?}")
             })?;
@@ -688,28 +722,19 @@ fn resolve_library_config(
             });
         }
 
-        import_library = boolean("import_library")?.unwrap_or(true);
-        plugin = boolean("plugin")?.unwrap_or(false);
+        import_library = library.bool("import_library")?.unwrap_or(true);
+        plugin = library.bool("plugin")?.unwrap_or(false);
 
-        if let Some(args) = string("rustflags")? {
+        if let Some(args) = library.str("rustflags")? {
             rustflags.extend(make_rustflags_args(args));
         }
 
-        if let Some(targets) = library.get("target") {
-            let targets = targets
-                .as_table()
-                .context("`package.metadata.capi.library.target` must be a table")?;
-            for (key, settings) in targets {
-                let platform = Platform::from_str(key).with_context(|| {
-                    format!("Invalid `package.metadata.capi.library.target.{key}`")
-                })?;
-                let settings = settings.as_table().with_context(|| {
-                    format!("`package.metadata.capi.library.target.{key}` must be a table")
-                })?;
-                if let Some(flags) = settings.get("rustflags") {
-                    let flags = flags.as_str().with_context(|| {
-                        format!("`package.metadata.capi.library.target.{key}.rustflags` must be a string")
-                    })?;
+        if let Some(targets) = library.section("target")? {
+            for (key, settings) in targets.table {
+                let platform = Platform::from_str(key)
+                    .with_context(|| format!("Invalid `{}.{key}`", targets.path))?;
+                let settings = TomlSection::new(settings, format!("{}.{key}", targets.path))?;
+                if let Some(flags) = settings.str("rustflags")? {
                     if platform.matches(name, &rustc_target.cfg) {
                         rustflags.extend(make_rustflags_args(flags));
                     }
@@ -756,57 +781,24 @@ fn parse_header_config(
     capi: Option<&toml::Value>,
 ) -> anyhow::Result<ParsedHeaderConfig> {
     let header = capi.and_then(|v| v.get("header"));
-    let enabled_explicit = header.and_then(|h| h.get("enabled")).is_some();
+    let get = |key: &str| header.and_then(|h| h.get(key));
+    let enabled_explicit = get("enabled").is_some();
 
-    let subdirectory = header
-        .as_ref()
-        .and_then(|h| h.get("subdirectory"))
-        .map(|v| {
-            if let Ok(b) = v.clone().try_into::<bool>() {
-                Ok(if b {
-                    String::from(name)
-                } else {
-                    String::from("")
-                })
-            } else {
-                v.clone().try_into::<String>()
-            }
-        })
-        .unwrap_or_else(|| Ok(String::from(name)))?;
+    let subdirectory = match get("subdirectory").and_then(|v| v.as_bool()) {
+        Some(true) => String::from(name),
+        Some(false) => String::new(),
+        None => parse_or_default(get("subdirectory"), String::from(name))?,
+    };
 
-    let config = if let Some(capi) = capi {
-        HeaderCApiConfig {
-            name: header
-                .as_ref()
-                .and_then(|h| h.get("name"))
-                .or_else(|| capi.get("header_name"))
-                .map(|v| v.clone().try_into())
-                .unwrap_or_else(|| Ok(String::from(name)))?,
-            subdirectory,
-            generation: header
-                .as_ref()
-                .and_then(|h| h.get("generation"))
-                .map(|v| v.clone().try_into())
-                .unwrap_or(Ok(true))?,
-            enabled: header
-                .as_ref()
-                .and_then(|h| h.get("enabled"))
-                .map(|v| v.clone().try_into())
-                .unwrap_or(Ok(true))?,
-            emit_version_constants: header
-                .as_ref()
-                .and_then(|h| h.get("emit_version_constants"))
-                .map(|v| v.clone().try_into())
-                .unwrap_or(Ok(true))?,
-        }
-    } else {
-        HeaderCApiConfig {
-            name: String::from(name),
-            subdirectory: String::from(name),
-            generation: true,
-            enabled: true,
-            emit_version_constants: true,
-        }
+    let config = HeaderCApiConfig {
+        name: parse_or_default(
+            get("name").or_else(|| capi.and_then(|capi| capi.get("header_name"))),
+            String::from(name),
+        )?,
+        subdirectory,
+        generation: parse_or_default(get("generation"), true)?,
+        enabled: parse_or_default(get("enabled"), true)?,
+        emit_version_constants: parse_or_default(get("emit_version_constants"), true)?,
     };
 
     Ok(ParsedHeaderConfig {
@@ -828,58 +820,25 @@ fn resolve_pkg_config_config(
     capi: Option<&toml::Value>,
 ) -> anyhow::Result<PkgConfigCApiConfig> {
     let pc = capi.and_then(|v| v.get("pkg_config"));
-    let mut pc_name = String::from(name);
-    let mut pc_filename = String::from(name);
-    let mut description = String::from(
-        pkg.manifest()
-            .metadata()
-            .description
-            .as_deref()
-            .unwrap_or(""),
-    );
-    let mut version = pkg.version().to_string();
-    let mut requires = None;
-    let mut requires_private = None;
-    let mut cflags = None;
-    let mut strip_include_path_components = 0;
-
-    if let Some(pc) = pc {
-        if let Some(override_name) = pc.get("name").and_then(|v| v.as_str()) {
-            pc_name = String::from(override_name);
-        }
-        if let Some(override_filename) = pc.get("filename").and_then(|v| v.as_str()) {
-            pc_filename = String::from(override_filename);
-        }
-        if let Some(override_description) = pc.get("description").and_then(|v| v.as_str()) {
-            description = String::from(override_description);
-        }
-        if let Some(override_version) = pc.get("version").and_then(|v| v.as_str()) {
-            version = String::from(override_version);
-        }
-        if let Some(req) = pc.get("requires").and_then(|v| v.as_str()) {
-            requires = Some(String::from(req));
-        }
-        if let Some(req) = pc.get("requires_private").and_then(|v| v.as_str()) {
-            requires_private = Some(String::from(req));
-        }
-        if let Some(flags) = pc.get("cflags").and_then(|v| v.as_str()) {
-            cflags = Some(String::from(flags));
-        }
-        strip_include_path_components = pc
-            .get("strip_include_path_components")
-            .map(|v| v.clone().try_into())
-            .unwrap_or_else(|| Ok(0))?
-    }
+    let string = |key: &str| pc.and_then(|v| v.get(key)).and_then(|v| v.as_str());
 
     Ok(PkgConfigCApiConfig {
-        name: pc_name,
-        filename: pc_filename,
-        description,
-        version,
-        requires,
-        requires_private,
-        cflags,
-        strip_include_path_components,
+        name: string("name").unwrap_or(name).into(),
+        filename: string("filename").unwrap_or(name).into(),
+        description: string("description")
+            .or(pkg.manifest().metadata().description.as_deref())
+            .unwrap_or("")
+            .into(),
+        version: string("version")
+            .map(String::from)
+            .unwrap_or_else(|| pkg.version().to_string()),
+        requires: string("requires").map(String::from),
+        requires_private: string("requires_private").map(String::from),
+        cflags: string("cflags").map(String::from),
+        strip_include_path_components: pc
+            .and_then(|v| v.get("strip_include_path_components"))
+            .map(|v| v.clone().try_into())
+            .unwrap_or_else(|| Ok(0))?,
     })
 }
 
@@ -1009,22 +968,19 @@ fn resolve_cmake_config(
     let Some(cmake) = cmake else {
         return Ok(None);
     };
-    let table = cmake
-        .as_table()
-        .with_context(|| format!("Value for `cmake` is not a table: {cmake:?}"))?;
-    let field = |key: &str| -> anyhow::Result<Option<String>> {
-        table
-            .get(key)
-            .map(|v| {
-                v.as_str()
-                    .map(String::from)
-                    .with_context(|| format!("Value for `cmake.{key}` is not a string: {v:?}"))
-            })
-            .transpose()
-    };
-    let name = field("name")?.unwrap_or_else(|| pkg_config.filename.clone());
-    let namespace = field("namespace")?.unwrap_or_else(|| name.clone());
-    let target = field("target")?.unwrap_or_else(|| library.name.clone());
+    let cmake = TomlSection::new(cmake, "cmake")?;
+    let name = cmake
+        .str("name")?
+        .map(String::from)
+        .unwrap_or_else(|| pkg_config.filename.clone());
+    let namespace = cmake
+        .str("namespace")?
+        .map(String::from)
+        .unwrap_or_else(|| name.clone());
+    let target = cmake
+        .str("target")?
+        .map(String::from)
+        .unwrap_or_else(|| library.name.clone());
     validate_cmake_name(&name)?;
     validate_cmake_target(&namespace, "namespace")?;
     validate_cmake_target(&target, "target")?;
@@ -2923,6 +2879,10 @@ rustflags = "-C opt-level=3"
             (
                 "library.target.foo.rustflags = 1",
                 "library.target.foo.rustflags",
+            ),
+            (
+                "[library.target.bar]\nrustflags = 1",
+                "library.target.bar.rustflags",
             ),
             ("library.version = 'oops'", "library.version"),
             ("library.target.'cfg(' = {}", "library.target.cfg("),
